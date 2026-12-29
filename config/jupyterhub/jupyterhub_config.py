@@ -13,7 +13,34 @@ BOOKING_DB = Path("/var/lib/spark-booking/booking.db")
 USERNAME_RE = re.compile(r"^[a-z][a-z0-9_-]{1,30}$")
 NON_LOGIN_SHELL_NAMES = {"nologin", "false", "sync", "halt", "shutdown"}
 EXCLUDED_SYSTEM_USERS = {"nobody", "slurm", "munge"}
+PAM_NEW_AUTHTOK_REQD = 12
 _LOG = logging.getLogger("spark-booking.jupyterhub")
+
+
+def _read_shadow_fields(username):
+    """Read (password_hash, lstchg) from /etc/shadow for username when accessible."""
+    if not username or not USERNAME_RE.match(username):
+        return None
+    try:
+        content = Path("/etc/shadow").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    prefix = f"{username}:"
+    for line in content.splitlines():
+        if line.startswith(prefix):
+            parts = line.split(":")
+            if len(parts) >= 3:
+                return parts[1], parts[2]
+            return None
+    return None
+
+
+def _pamela_auth(pamela_mod, username, password, service, encoding):
+    kwargs = {"service": service, "encoding": encoding}
+    try:
+        return pamela_mod.authenticate(username, password, resetcreds=False, **kwargs)
+    except TypeError:
+        return pamela_mod.authenticate(username, password, **kwargs)
 
 
 def _is_managed_human_user(username):
@@ -73,11 +100,34 @@ class SparkBookingPAMAuthenticator(PAMAuthenticator):
 
     async def authenticate(self, handler, data):
         username = (data or {}).get("username", "").strip()
+        password = (data or {}).get("password", "")
         ok, reason = _is_user_allowed(username)
         if not ok:
             self.log.warning("Blocked JupyterHub login for %s: %s", username, reason)
             return None
-        return await super().authenticate(handler, data)
+        if not password:
+            return None
+        try:
+            import pamela
+        except ImportError:
+            return await super().authenticate(handler, data)
+
+        service = getattr(self, "service", "login")
+        encoding = getattr(self, "encoding", "utf-8")
+        try:
+            _pamela_auth(pamela, username, password, service=service, encoding=encoding)
+            return username
+        except pamela.PAMError as e:
+            errno = getattr(e, "errno", None)
+            if errno == PAM_NEW_AUTHTOK_REQD:
+                fields = _read_shadow_fields(username)
+                if fields is not None and fields[0].startswith(("!", "*")):
+                    self.log.warning("Blocked locked account %s with PAM_NEW_AUTHTOK_REQD", username)
+                    return None
+                self.log.info("Allowing JupyterHub login for %s with pending initial password change", username)
+                return username
+            self.log.warning("PAM authentication failed for %s: errno=%s err=%s", username, errno, e)
+            return None
 
     async def post_auth_hook(self, authenticator, handler, authentication):
         uname = authentication.get("name")

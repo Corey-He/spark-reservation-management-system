@@ -269,6 +269,95 @@ class TestConfigAndStaticRegression(IsolatedEnvMixin, unittest.TestCase):
         css_txt = (REPO_ROOT / "static" / "style.css").read_text(encoding="utf-8")
         self.assertIn("--ws-ink-3:", css_txt)
 
+    def test_jupyterhub_allows_expired_initial_password_and_blocks_locked_or_wrong(self):
+        import asyncio
+        import logging
+        import types
+
+        jh_path = REPO_ROOT / "config" / "jupyterhub" / "jupyterhub_config.py"
+        jh_src = jh_path.read_text(encoding="utf-8")
+        self.assertIn("PAM_NEW_AUTHTOK_REQD", jh_src)
+        self.assertIn("_read_shadow_fields", jh_src)
+
+        class _FakePAMError(Exception):
+            def __init__(self, msg="", errno=None):
+                super().__init__(msg)
+                self.errno = errno
+
+        class _BasePAMAuth:
+            service = "login"
+            encoding = "utf-8"
+
+            def __init__(self):
+                self.log = logging.getLogger("test.jh")
+
+            async def authenticate(self, handler, data):
+                return None
+
+        class _BaseSpawner:
+            pass
+
+        class _FakeHTTPError(Exception):
+            def __init__(self, code, msg=""):
+                super().__init__(msg)
+                self.status_code = code
+
+        class _DummyConfig:
+            def __getattr__(self, name):
+                child = _DummyConfig()
+                setattr(self, name, child)
+                return child
+
+        fake_jh = types.ModuleType("jupyterhub")
+        fake_jh_auth = types.ModuleType("jupyterhub.auth")
+        fake_jh_auth.PAMAuthenticator = _BasePAMAuth
+        fake_sd = types.ModuleType("systemdspawner")
+        fake_sd.SystemdSpawner = _BaseSpawner
+        fake_tornado = types.ModuleType("tornado")
+        fake_tornado.web = types.SimpleNamespace(HTTPError=_FakeHTTPError)
+        fake_pamela = types.ModuleType("pamela")
+        fake_pamela.PAMError = _FakePAMError
+
+        ns = {"get_config": lambda: _DummyConfig()}
+        with mock.patch.dict(
+            "sys.modules",
+            {
+                "jupyterhub": fake_jh,
+                "jupyterhub.auth": fake_jh_auth,
+                "systemdspawner": fake_sd,
+                "tornado": fake_tornado,
+                "pamela": fake_pamela,
+            },
+        ):
+            exec(compile(jh_src, str(jh_path), "exec"), ns)
+            ns["BOOKING_DB"] = self.tmp / "no-booking.db"
+            auth = ns["SparkBookingPAMAuthenticator"]()
+
+            # Expired initial password (errno=12) and unlocked shadow -> allowed
+            fake_pamela.authenticate = mock.Mock(side_effect=_FakePAMError("expired", errno=12))
+            with mock.patch.dict(ns, {"_read_shadow_fields": lambda u: ("$6$hash", "0")}):
+                self.assertEqual(
+                    asyncio.run(auth.authenticate(None, {"username": "alice", "password": "initpass"})),
+                    "alice",
+                )
+                # root must still be blocked
+                self.assertIsNone(
+                    asyncio.run(auth.authenticate(None, {"username": "root", "password": "initpass"}))
+                )
+
+            # Locked account even with errno=12 -> blocked
+            with mock.patch.dict(ns, {"_read_shadow_fields": lambda u: ("!$6$hash", "0")}):
+                self.assertIsNone(
+                    asyncio.run(auth.authenticate(None, {"username": "alice", "password": "initpass"}))
+                )
+
+            # Wrong password (errno=7) -> blocked
+            fake_pamela.authenticate = mock.Mock(side_effect=_FakePAMError("bad pw", errno=7))
+            with mock.patch.dict(ns, {"_read_shadow_fields": lambda u: ("$6$hash", "0")}):
+                self.assertIsNone(
+                    asyncio.run(auth.authenticate(None, {"username": "alice", "password": "wrong"}))
+                )
+
 
 class TestDatabase(IsolatedEnvMixin, unittest.TestCase):
     def setUp(self):
