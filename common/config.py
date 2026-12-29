@@ -43,6 +43,13 @@ def get_status_json_path() -> Path:
     return get_run_dir() / "status.json"
 
 
+def get_metrics_json_path() -> Path:
+    override = os.environ.get("SPARK_BOOKING_METRICS_JSON")
+    if override:
+        return Path(override)
+    return get_run_dir() / "metrics.json"
+
+
 def get_enforcer_pid_path() -> Path:
     override = os.environ.get("SPARK_BOOKING_ENFORCER_PID")
     if override:

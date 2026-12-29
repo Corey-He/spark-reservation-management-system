@@ -638,14 +638,16 @@ def get_gpu_status() -> Dict[str, Any]:
         "available": False,
         "name": "NVIDIA GB10",
         "util_percent": 0,
+        "mem_util_percent": 0,
         "temp_c": None,
         "power_w": None,
+        "clock_mhz": None,
         "compute_apps": [],
     }
     res = _run(
         [
             "/usr/bin/nvidia-smi",
-            "--query-gpu=name,utilization.gpu,temperature.gpu,power.draw",
+            "--query-gpu=name,utilization.gpu,utilization.memory,temperature.gpu,power.draw,clocks.gr",
             "--format=csv,noheader,nounits",
         ],
         c_locale=True,
@@ -660,14 +662,27 @@ def get_gpu_status() -> Dict[str, Any]:
                 info["util_percent"] = int(float(parts[1]))
             except ValueError:
                 info["util_percent"] = 0
+            if len(parts) >= 6:
+                try:
+                    info["mem_util_percent"] = int(float(parts[2]))
+                except ValueError:
+                    info["mem_util_percent"] = 0
+                temp_idx, power_idx, clock_idx = 3, 4, 5
+            else:
+                temp_idx, power_idx, clock_idx = 2, 3, -1
             try:
-                info["temp_c"] = int(float(parts[2]))
+                info["temp_c"] = int(float(parts[temp_idx]))
             except ValueError:
                 info["temp_c"] = None
             try:
-                info["power_w"] = round(float(parts[3]), 1)
+                info["power_w"] = round(float(parts[power_idx]), 2)
             except ValueError:
                 info["power_w"] = None
+            if clock_idx >= 0 and len(parts) > clock_idx:
+                try:
+                    info["clock_mhz"] = int(float(parts[clock_idx]))
+                except ValueError:
+                    info["clock_mhz"] = None
 
     apps_res = _run(
         [
@@ -739,6 +754,227 @@ def get_system_stats() -> Dict[str, Any]:
         "disk_used_gb": disk_used_gb,
         "disk_avail_gb": disk_avail_gb,
     }
+
+
+def read_proc_stat_totals() -> Tuple[int, int]:
+    """Return (total_ticks, idle_ticks) from /proc/stat aggregate cpu line."""
+    try:
+        first = Path("/proc/stat").read_text(encoding="utf-8", errors="ignore").splitlines()[0]
+    except (OSError, IndexError):
+        return 0, 0
+    parts = first.split()
+    if len(parts) < 5 or parts[0] != "cpu":
+        return 0, 0
+    vals: List[int] = []
+    for tok in parts[1:]:
+        try:
+            vals.append(int(tok))
+        except ValueError:
+            vals.append(0)
+    total = sum(vals)
+    idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+    return total, idle
+
+
+def get_cpu_freq_ghz() -> Optional[float]:
+    freqs_khz: List[int] = []
+    cpu_root = Path("/sys/devices/system/cpu")
+    if not cpu_root.exists():
+        return None
+    for fpath in cpu_root.glob("cpu[0-9]*/cpufreq/scaling_cur_freq"):
+        try:
+            raw = fpath.read_text(encoding="utf-8", errors="ignore").strip()
+            if raw.isdigit():
+                freqs_khz.append(int(raw))
+        except OSError:
+            continue
+    if not freqs_khz:
+        return None
+    return round(sum(freqs_khz) / len(freqs_khz) / 1_000_000.0, 2)
+
+
+def get_host_sensors() -> Dict[str, Any]:
+    """Collect real host temperatures, fan RPM, and optional non-GPU CPU power."""
+    cpu_temps: List[float] = []
+    nvme_temps: List[float] = []
+    fan_rpms: List[int] = []
+    cpu_powers: List[float] = []
+
+    hwmon_root = Path("/sys/class/hwmon")
+    if hwmon_root.exists():
+        for hdir in sorted(hwmon_root.glob("hwmon*")):
+            try:
+                name = (hdir / "name").read_text(encoding="utf-8", errors="ignore").strip().lower()
+            except OSError:
+                name = ""
+
+            if name in ("coretemp", "k10temp", "acpitz", "cpu_thermal", "soc_thermal"):
+                for tf in hdir.glob("temp*_input"):
+                    try:
+                        val = int(tf.read_text(encoding="utf-8", errors="ignore").strip()) / 1000.0
+                        if -10.0 < val < 130.0:
+                            cpu_temps.append(val)
+                    except (OSError, ValueError):
+                        continue
+            elif name == "nvme":
+                tf = hdir / "temp1_input"
+                try:
+                    val = int(tf.read_text(encoding="utf-8", errors="ignore").strip()) / 1000.0
+                    if -10.0 < val < 130.0:
+                        nvme_temps.append(val)
+                except (OSError, ValueError):
+                    pass
+
+            for ff in hdir.glob("fan*_input"):
+                try:
+                    rpm = int(ff.read_text(encoding="utf-8", errors="ignore").strip())
+                    if rpm >= 0:
+                        fan_rpms.append(rpm)
+                except (OSError, ValueError):
+                    continue
+
+            if not any(tok in name for tok in ("gpu", "nvidia", "nvme")):
+                for pf in list(hdir.glob("power*_input")) + list(hdir.glob("power*_average")):
+                    try:
+                        pw = int(pf.read_text(encoding="utf-8", errors="ignore").strip()) / 1_000_000.0
+                        if 0.0 <= pw < 2000.0:
+                            cpu_powers.append(pw)
+                    except (OSError, ValueError):
+                        continue
+
+    if not cpu_temps:
+        tz_root = Path("/sys/class/thermal")
+        if tz_root.exists():
+            for zdir in sorted(tz_root.glob("thermal_zone*")):
+                try:
+                    val = int((zdir / "temp").read_text(encoding="utf-8", errors="ignore").strip()) / 1000.0
+                    if -10.0 < val < 130.0:
+                        cpu_temps.append(val)
+                except (OSError, ValueError):
+                    continue
+
+    return {
+        "cpu_temp_c": round(max(cpu_temps), 1) if cpu_temps else None,
+        "nvme_temp_c": round(max(nvme_temps), 1) if nvme_temps else None,
+        "fan_rpm": int(round(sum(fan_rpms) / len(fan_rpms))) if fan_rpms else None,
+        "cpu_power_w": round(sum(cpu_powers), 2) if cpu_powers else None,
+    }
+
+
+def _get_running_jupyter_users() -> Set[str]:
+    users: Set[str] = set()
+    res = _run(
+        [
+            "/usr/bin/systemctl",
+            "list-units",
+            "--type=service",
+            "--state=running",
+            "--plain",
+            "--no-legend",
+            "jupyter-*-singleuser.service",
+        ],
+        c_locale=True,
+    )
+    if res.returncode != 0 or not res.stdout.strip():
+        return users
+    for line in res.stdout.splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        unit = parts[0]
+        m = re.match(r"^jupyter-(.+)-singleuser\.service$", unit)
+        if m:
+            users.add(m.group(1))
+    return users
+
+
+def get_all_user_slice_usage(users: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """Batch-read systemd user-<uid>.slice usage plus login/JupyterHub channels."""
+    if not users:
+        return {}
+    units = [f"user-{int(u['uid'])}.slice" for u in users]
+    slice_map: Dict[str, Dict[str, str]] = {}
+    res = _run(
+        [
+            "/usr/bin/systemctl",
+            "show",
+            *units,
+            "-p", "Id",
+            "-p", "MemoryCurrent",
+            "-p", "CPUUsageNSec",
+            "-p", "TasksCurrent",
+            "-p", "CPUQuotaPerSecUSec",
+            "-p", "MemoryMax",
+        ],
+        c_locale=True,
+    )
+    if res.returncode == 0 and res.stdout.strip():
+        cur: Dict[str, str] = {}
+        for raw_line in res.stdout.splitlines():
+            line = raw_line.strip()
+            if not line:
+                if cur.get("Id"):
+                    slice_map[cur["Id"]] = cur
+                cur = {}
+                continue
+            if "=" in line:
+                k, v = line.split("=", 1)
+                cur[k.strip()] = v.strip()
+        if cur.get("Id"):
+            slice_map[cur["Id"]] = cur
+
+    sessions_by_user = get_active_loginctl_users()
+    jh_users = _get_running_jupyter_users()
+    out: Dict[str, Dict[str, Any]] = {}
+
+    for u in users:
+        uname = u["username"]
+        uid = int(u["uid"])
+        sl = slice_map.get(f"user-{uid}.slice", {})
+
+        def _parse_int(val: Optional[str]) -> int:
+            s = (val or "").strip()
+            if s.isdigit():
+                return int(s)
+            return 0
+
+        mem_cur_bytes = _parse_int(sl.get("MemoryCurrent"))
+        cpu_usage_ns = _parse_int(sl.get("CPUUsageNSec"))
+        tasks = _parse_int(sl.get("TasksCurrent"))
+        mem_max_raw = (sl.get("MemoryMax") or "").strip()
+        mem_max_gb: Optional[float] = (
+            round(int(mem_max_raw) / (1024 ** 3), 1)
+            if mem_max_raw.isdigit()
+            else None
+        )
+
+        channels: List[str] = []
+        sess_list = sessions_by_user.get(uname, [])
+        has_desktop = any(s.get("seat") == "seat0" for s in sess_list)
+        ssh_count = sum(1 for s in sess_list if s.get("seat") != "seat0")
+        if has_desktop:
+            channels.append("本地桌面")
+        if ssh_count == 1:
+            channels.append("SSH")
+        elif ssh_count > 1:
+            channels.append(f"SSH ×{ssh_count}")
+        if uname in jh_users:
+            channels.append("JupyterHub")
+        if not channels and tasks > 0:
+            channels.append("后台任务")
+
+        out[uname] = {
+            "uid": uid,
+            "mem_bytes": mem_cur_bytes,
+            "mem_gb": round(mem_cur_bytes / (1024 ** 3), 2),
+            "mem_max_gb": mem_max_gb,
+            "cpu_usage_ns": cpu_usage_ns,
+            "cpu_quota_raw": (sl.get("CPUQuotaPerSecUSec") or "").strip(),
+            "tasks": tasks,
+            "channels": channels,
+            "has_session": bool(sess_list) or (uname in jh_users),
+        }
+    return out
 
 
 def _scan_proc_gpu_pids(uid: int, existing_devs: Set[str]) -> Set[int]:

@@ -3,7 +3,6 @@ setlocal EnableExtensions EnableDelayedExpansion
 chcp 65001 >nul
 title Spark GPU 预约系统 ^& JupyterHub 一键连接
 
-REM 分发给课题组前请将下方 SSH_HOST 与 SSH_PORT 替换为实际服务器地址与 SSH 端口
 set "SSH_HOST=your-server-ip"
 set "SSH_PORT=22"
 set "WEB_PORT=8080"

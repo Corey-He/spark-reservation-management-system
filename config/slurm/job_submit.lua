@@ -37,7 +37,7 @@ function slurm_job_submit(job_desc, part_list, submit_uid)
     if st.active_uid ~= submit_uid then
         local holder = (st.active_user ~= "" and st.active_user) or "空闲（无人预约）"
         slurm.log_user(
-            "spark-booking: 当前未处于你的有效预约时段（当前占用者：%s），禁止提交作业。请先前往 %s 预约。",
+            "spark-booking: 当前未处于你的有效预约时段（当前预约人员：%s），禁止提交作业。请先前往 %s 预约。",
             holder,
             st.web_url
         )

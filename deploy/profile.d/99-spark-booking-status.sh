@@ -25,26 +25,29 @@ idle_min = int((s.get("gpu_idle_seconds") or 0) // 60)
 idle_cancel_min = int((s.get("gpu_idle_cancel_seconds") or 21600) // 60)
 unbooked_max_h = s.get("unbooked_max_login_hours", 6.0)
 disk_limit = s.get("disk_quota_gb", 300)
+booked_desc = s.get("booked_resource_desc") or "16 核 CPU / 100 GB 内存"
+unbooked_desc = s.get("unbooked_resource_desc") or "1 核 CPU / 1 GB 内存"
 slurm_on = bool(s.get("slurm_enabled", False))
 
 end_str = time.strftime("%Y-%m-%d %H:%M", time.localtime(act_end)) if act_end else ""
 rem_h = round(rem_sec / 3600.0, 1)
+idle_cancel_h = round(idle_cancel_min / 60.0, 1)
 
 hostname = socket.gethostname()
 print(f"\033[1;36m================ {hostname} 资源预约状态 ================\033[0m")
 if act_user == me:
-    print(f"\033[1;32m[已解锁]\033[0m 你的预约生效中（至 {end_str}，剩余 {rem_h}h）：16核 / 100G / 独占 GPU")
-    print(f"         GPU 利用率 {gpu_util}%，当前连续空闲 {idle_min} 分钟（满 {idle_cancel_min} 分钟自动取消并硬回收）")
+    print(f"\033[1;32m[已生效]\033[0m 你的预约生效中（至 {end_str}，剩余 {rem_h} 小时）：{booked_desc} / 独占 GPU")
+    print(f"         GPU 利用率 {gpu_util}%，已连续空闲 {idle_min} 分钟（满 {idle_cancel_h:g} 小时自动释放并收回 GPU 权限）")
     if slurm_on:
-        print("         已开启混合模式：可用 sbatch/srun 提交脱机作业（关闭 SSH 不中断），也可直接交互使用 GPU。")
+        print("         已开启 Slurm 调度：可用 sbatch/srun 提交后台任务（断开连接不中断），也可直接交互使用 GPU。")
 elif act_user:
-    print(f"\033[1;33m[已占用]\033[0m 当前重度预约者：{act_user}（至 {end_str}，剩余 {rem_h}h）")
-    print(f"         你当前处于未预约模式（普通用户 1核/1G+512M Swap/无GPU/最多连续登录{unbooked_max_h:g}h）")
-    print(f"         请前往预约平台预约其他时段：{web_url}")
+    print(f"\033[1;33m[已有预约]\033[0m 当前预约人员：{act_user}（至 {end_str}，剩余 {rem_h} 小时）")
+    print(f"           你当前未预约（普通用户限 {unbooked_desc} / 无 GPU，连续在线不超过 {unbooked_max_h:g} 小时）")
+    print(f"           如需使用 GPU，请前往预约平台预约其他时段：{web_url}")
 else:
-    print("\033[1;33m[空闲未约]\033[0m 当前服务器空闲，但你尚未预约，GPU 与高算力暂未解锁")
-    print(f"           如需运行重计算请先预约：{web_url}")
-print(f"           单用户磁盘配额上限：{disk_limit}G（目录 0700 独立隔离）")
+    print("\033[1;33m[当前空闲]\033[0m 服务器当前无预约人员，但你尚未预约，GPU 暂未解锁")
+    print(f"           如需使用 GPU，请先前往预约平台预约：{web_url}")
+print(f"           个人磁盘存储上限：{disk_limit} GB（个人目录独立隔离，他人无法查看）")
 if os.path.isdir("/opt/conda"):
     parsed = urlsplit(web_url)
     jh_scheme = parsed.scheme or "http"

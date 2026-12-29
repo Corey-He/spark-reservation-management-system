@@ -207,6 +207,33 @@ class TestConfigAndStaticRegression(IsolatedEnvMixin, unittest.TestCase):
         self.assertIn("Before=display-manager.service", unit)
         self.assertIn("ExecStartPre=-", unit)
 
+    def test_no_confusing_legacy_ui_terms(self):
+        banned = [
+            "重度占用者",
+            "重度预约者",
+            "单重度独占位",
+            "豁免上限",
+            "管理豁免",
+            "磁盘配额 / 系统内存",
+            "1核/1G",
+            "1核 / 1G",
+        ]
+        targets = [
+            REPO_ROOT / "static" / "index.html",
+            REPO_ROOT / "static" / "app.js",
+            REPO_ROOT / "app" / "main.py",
+            REPO_ROOT / "enforcer" / "daemon.py",
+            REPO_ROOT / "deploy" / "profile.d" / "99-spark-booking-status.sh",
+            REPO_ROOT / "config" / "slurm" / "job_submit.lua",
+        ]
+        hits = []
+        for path in targets:
+            text = path.read_text(encoding="utf-8")
+            for term in banned:
+                if term in text:
+                    hits.append(f"{path.relative_to(REPO_ROOT)}: {term}")
+        self.assertEqual(hits, [], f"Found confusing legacy terms: {hits}")
+
 
 class TestDatabase(IsolatedEnvMixin, unittest.TestCase):
     def setUp(self):
@@ -577,6 +604,53 @@ class TestEnforcerDaemon(IsolatedEnvMixin, unittest.TestCase):
         )
         self.assertEqual(mock_evict.call_count, 1)
 
+    def test_enforcer_collect_metrics_sample_writes_ring_buffer(self):
+        base = int(time.time())
+        gpu_sample = {
+            "available": True,
+            "name": "NVIDIA GB10",
+            "util_percent": 35,
+            "mem_util_percent": 20,
+            "temp_c": 44,
+            "power_w": 18.5,
+            "clock_mhz": 1200,
+            "compute_apps": [{"pid": 123, "uid": 1001, "username": "alice"}],
+        }
+        sys_sample = {"cpu_count": 20, "load1": 2.0, "mem_total_gb": 120.0, "mem_used_gb": 30.0}
+        sensors_sample = {"cpu_temp_c": 42.5, "nvme_temp_c": 36.0, "fan_rpm": 2100, "cpu_power_w": None}
+        usage_1 = {
+            "alice": {"uid": 1001, "mem_gb": 2.5, "mem_max_gb": 100.0, "cpu_usage_ns": 1_000_000_000, "tasks": 5, "channels": ["SSH"], "has_session": True},
+            "admin1": {"uid": 1000, "mem_gb": 1.2, "mem_max_gb": 4.0, "cpu_usage_ns": 500_000_000, "tasks": 10, "channels": ["本地桌面"], "has_session": True},
+            "bob": {"uid": 1002, "mem_gb": 0.0, "mem_max_gb": 1.0, "cpu_usage_ns": 0, "tasks": 0, "channels": [], "has_session": False},
+        }
+        usage_2 = json.loads(json.dumps(usage_1))
+        usage_2["alice"]["cpu_usage_ns"] = 7_000_000_000
+
+        with mock.patch("enforcer.daemon.get_gpu_status", return_value=gpu_sample), \
+             mock.patch("enforcer.daemon.apply_gpu_acls", return_value=(True, "ok")), \
+             mock.patch("enforcer.daemon.get_system_stats", return_value=sys_sample), \
+             mock.patch("enforcer.daemon.get_cpu_freq_ghz", return_value=2.8), \
+             mock.patch("enforcer.daemon.get_host_sensors", return_value=sensors_sample), \
+             mock.patch("enforcer.daemon.read_proc_stat_totals", side_effect=[(1000, 800), (1200, 900)]), \
+             mock.patch("enforcer.daemon.time.monotonic", side_effect=[100.0, 103.0]), \
+             mock.patch("enforcer.daemon.get_all_user_slice_usage", side_effect=[usage_1, usage_2]):
+            self.daemon.collect_metrics_sample(now=base)
+            payload = self.daemon.collect_metrics_sample(now=base + 3)
+
+        metrics_path = self.run_dir / "metrics.json"
+        self.assertTrue(metrics_path.exists())
+        disk_data = json.loads(metrics_path.read_text(encoding="utf-8"))
+        self.assertEqual(len(disk_data["history"]), 2)
+        self.assertEqual(disk_data["latest"]["cpu_pct"], 50.0)
+        self.assertEqual(disk_data["latest"]["gpu_util"], 35)
+        self.assertEqual(disk_data["latest"]["gpu_power"], 18.5)
+        self.assertEqual(disk_data["latest"]["cpu_temp"], 42.5)
+        self.assertEqual(disk_data["latest"]["fan_rpm"], 2100)
+        alice_live = next(u for u in payload["users_live"] if u["username"] == "alice")
+        self.assertTrue(alice_live["online"])
+        self.assertEqual(alice_live["cpu_cores"], 2.0)
+        self.assertEqual(alice_live["gpu_procs"], 1)
+
 
 @unittest.skipUnless(HAS_WEB, "fastapi/uvicorn not installed in this Python environment")
 class TestWebAPI(IsolatedEnvMixin, unittest.TestCase):
@@ -629,6 +703,37 @@ class TestWebAPI(IsolatedEnvMixin, unittest.TestCase):
         self.assertEqual(status, 200)
         return sc.split(";", 1)[0]
 
+    def _req_raw(self, method, path, body=None, cookie=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        headers = {"Content-Type": "application/json"}
+        if cookie:
+            headers["Cookie"] = cookie
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        conn.request(method, path, body=data, headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8")
+        resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+        conn.close()
+        return resp.status, raw, resp_headers
+
+    def test_public_info_and_index_no_cache(self):
+        st, raw_html, headers = self._req_raw("GET", "/")
+        self.assertEqual(st, 200)
+        self.assertEqual(headers.get("cache-control"), "no-cache")
+        self.assertIn("当前预约人员", raw_html)
+        self.assertIn("个人磁盘空间", raw_html)
+        self.assertIn("性能监控", raw_html)
+
+        st2, info, _ = self._req("GET", "/api/public-info")
+        self.assertEqual(st2, 200)
+        self.assertEqual(info["policy"]["max_booking_hours_normal"], 48)
+        self.assertEqual(info["policy"]["max_advance_days"], 7)
+        self.assertEqual(info["policy"]["unbooked_login_max_minutes"], 360)
+        self.assertEqual(info["quotas"]["booked"]["cpu_quota"], "1600%")
+        self.assertEqual(info["quotas"]["booked"]["memory_max"], "100G")
+        self.assertEqual(info["quotas"]["default_disk_quota_gb"], 300)
+        self.assertNotIn("initial_admins", info["policy"])
+
     def test_health_login_rate_limit_and_root_blocked(self):
         st, data, _ = self._req("GET", "/api/health")
         self.assertEqual((st, data), (200, {"ok": True}))
@@ -658,7 +763,7 @@ class TestWebAPI(IsolatedEnvMixin, unittest.TestCase):
              mock.patch.object(self.app_main, "get_all_disk_quotas", return_value={}), \
              mock.patch.object(self.app_main, "get_slurm_queue", return_value=[]):
             # Immediate 2h booking succeeds as active
-            st, data, _ = self._req("POST", "/api/reservations", {"start_ts": now - 60, "end_ts": now + 7200, "purpose": "run1"}, alice_cookie)
+            st, data, _ = self._req("POST", "/api/reservations", {"start_ts": now, "end_ts": now + 7200, "purpose": "run1"}, alice_cookie)
             self.assertEqual(st, 200)
             self.assertEqual(data["reservation"]["status"], "active")
             res1_id = data["reservation"]["id"]
@@ -740,6 +845,101 @@ class TestWebAPI(IsolatedEnvMixin, unittest.TestCase):
             got_missing = self.app_main._get_cached_gpu_status()
         self.assertEqual(got_missing, live_gpu)
         self.assertEqual(mock_gpu.call_count, 1)
+
+    def test_metrics_endpoint_role_isolation_and_history_filter(self):
+        now = int(time.time())
+        metrics_path = self.run_dir / "metrics.json"
+        metrics_path.write_text(
+            json.dumps({
+                "updated_at": now,
+                "interval_seconds": 3,
+                "hardware": {"cpu_count": 20, "mem_total_gb": 120.0, "gpu_name": "NVIDIA GB10", "cpu_power_supported": False},
+                "latest": {"ts": now, "cpu_pct": 12.5, "gpu_util": 5, "gpu_power": 6.2},
+                "history": [
+                    {"ts": now - 600, "cpu_pct": 1.0, "gpu_util": 0},
+                    {"ts": now - 60, "cpu_pct": 8.0, "gpu_util": 2},
+                    {"ts": now, "cpu_pct": 12.5, "gpu_util": 5},
+                ],
+                "users_live": [
+                    {"username": "alice", "uid": 1001, "role": "user", "online": True, "cpu_cores": 1.5, "cpu_pct": 7.5, "mem_gb": 1.2, "mem_max_gb": 100.0, "tasks": 4, "gpu_procs": 1, "channels": ["SSH"]},
+                    {"username": "bob", "uid": 1002, "role": "user", "online": False, "cpu_cores": 0.0, "cpu_pct": 0.0, "mem_gb": 0.0, "mem_max_gb": 1.0, "tasks": 0, "gpu_procs": 0, "channels": []},
+                ],
+            }),
+            encoding="utf-8",
+        )
+        alice_cookie = self._login("alice")
+        admin_cookie = self._login("admin1")
+
+        st, data_user, _ = self._req("GET", "/api/metrics?minutes=5", cookie=alice_cookie)
+        self.assertEqual(st, 200)
+        self.assertEqual(len(data_user["history"]), 2)
+        self.assertNotIn("users_live", data_user)
+
+        st, data_admin, _ = self._req("GET", "/api/metrics?minutes=5", cookie=admin_cookie)
+        self.assertEqual(st, 200)
+        self.assertEqual(len(data_admin["history"]), 2)
+        self.assertIn("users_live", data_admin)
+
+        st, _, _ = self._req("GET", "/api/admin/online-users", cookie=alice_cookie)
+        self.assertEqual(st, 403)
+        st, ou, _ = self._req("GET", "/api/admin/online-users", cookie=admin_cookie)
+        self.assertEqual(st, 200)
+        self.assertEqual(ou["summary"]["online_count"], 1)
+        self.assertEqual(ou["items"][0]["username"], "alice")
+
+    def test_audit_summary_grouped_by_actor_and_detail_lookup(self):
+        alice_cookie = self._login("alice")
+        admin_cookie = self._login("admin1")
+
+        now = int(time.time())
+        with db_mod.db_session(immediate=True) as conn:
+            conn.execute("INSERT INTO audit_logs (ts, actor, action, target, detail) VALUES (?, 'alice', 'reservation_create', 'res#1', 'd1')", (now - 300,))
+            conn.execute("INSERT INTO audit_logs (ts, actor, action, target, detail) VALUES (?, 'alice', 'web_login', 'alice', '')", (now - 200,))
+            conn.execute("INSERT INTO audit_logs (ts, actor, action, target, detail) VALUES (?, 'enforcer', 'hard_reclaim', 'bob', 'done')", (now + 10,))
+            conn.execute("INSERT INTO audit_logs (ts, actor, action, target, detail) VALUES (?, 'admin1', 'reservation_approve', 'res#1', 'ok')", (now + 20,))
+
+        st, _, _ = self._req("GET", "/api/admin/audit/summary", cookie=alice_cookie)
+        self.assertEqual(st, 403)
+        st, _, _ = self._req("GET", "/api/admin/audit/by-actor/alice", cookie=alice_cookie)
+        self.assertEqual(st, 403)
+
+        st, summ, _ = self._req("GET", "/api/admin/audit/summary", cookie=admin_cookie)
+        self.assertEqual(st, 200)
+        actors = [it["actor"] for it in summ["items"]]
+        self.assertEqual(actors[0], "admin1")
+        self.assertEqual(actors[1], "enforcer")
+        self.assertEqual(actors[2], "alice")
+        alice_row = next(it for it in summ["items"] if it["actor"] == "alice")
+        self.assertEqual(alice_row["total_count"], 3)  # 2 inserted + 1 web_login from _login("alice")
+
+        st, det, _ = self._req("GET", "/api/admin/audit/by-actor/alice", cookie=admin_cookie)
+        self.assertEqual(st, 200)
+        self.assertTrue(all(it["actor"] == "alice" for it in det["items"]))
+        self.assertEqual(len(det["items"]), 3)
+
+    def test_reservation_window_forbids_past_and_beyond_7_days(self):
+        alice_cookie = self._login("alice")
+        now = int(time.time())
+        with mock.patch.object(self.app_main, "trigger_enforcer_sync", return_value=True):
+            # Past start time rejected
+            st, d, _ = self._req("POST", "/api/reservations", {"start_ts": now - 120, "end_ts": now + 3600}, alice_cookie)
+            self.assertEqual(st, 400)
+            self.assertIn("当前系统时间之前", d["detail"])
+
+            # End beyond 7 days rejected
+            st, d, _ = self._req("POST", "/api/reservations", {"start_ts": now + 6 * 86400, "end_ts": now + 7 * 86400 + 3600}, alice_cookie)
+            self.assertEqual(st, 400)
+            self.assertIn("7 天", d["detail"])
+
+            # Start beyond 7 days rejected
+            st, d, _ = self._req("POST", "/api/reservations", {"start_ts": now + 7 * 86400 + 60, "end_ts": now + 7 * 86400 + 7200}, alice_cookie)
+            self.assertEqual(st, 400)
+            self.assertIn("7 天", d["detail"])
+
+            # Within 7 days accepted
+            st, d, _ = self._req("POST", "/api/reservations", {"start_ts": now + 7 * 86400 - 3600, "end_ts": now + 7 * 86400 - 300}, alice_cookie)
+            self.assertEqual(st, 200)
+            self.assertEqual(d["reservation"]["status"], "approved")
 
 
 if __name__ == "__main__":

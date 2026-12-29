@@ -8,21 +8,21 @@ web:
   session_ttl_hours: 24
 
 quotas:
-  # 当前有效预约者（单重度独占位）
+  # 当前有效预约人员（单人独占 GPU）
   booked:
     cpu_quota: "1600%"
     cpu_weight: 300
     memory_high: "95G"
     memory_max: "100G"
     memory_swap_max: "4G"
-  # 未预约管理员豁免配额
+  # 管理员未预约时的默认配额
   admin_unbooked:
     cpu_quota: "200%"
     cpu_weight: 100
     memory_high: "3600M"
     memory_max: "4G"
     memory_swap_max: "1G"
-  # 未预约普通用户受限配额
+  # 普通用户未预约时的默认限制
   user_unbooked:
     cpu_quota: "100%"
     cpu_weight: 30
@@ -36,6 +36,7 @@ quotas:
 
 policy:
   max_booking_hours_normal: 48
+  max_advance_days: 7
   min_booking_minutes: 15
   gpu_idle_warn_minutes: 300      # 5 小时预警
   gpu_idle_cancel_minutes: 360    # 6 小时自动取消并硬回收

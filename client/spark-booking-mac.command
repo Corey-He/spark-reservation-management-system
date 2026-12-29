@@ -3,7 +3,6 @@
 # 双击运行（macOS 首次需 chmod +x spark-booking-mac.command）或执行: bash spark-booking-mac.command
 set -u
 
-# 分发给课题组前请将下方 SSH_HOST 与 SSH_PORT 替换为实际服务器地址与 SSH 端口
 SSH_HOST="your-server-ip"
 SSH_PORT="22"
 WEB_PORT="8080"
