@@ -23,7 +23,7 @@ if [ -f /etc/gdm3/PostLogin/Default ] && grep -q "# spark-booking:" /etc/gdm3/Po
 fi
 rm -f /etc/tmpfiles.d/spark-booking.conf
 rm -f /usr/local/bin/spark-booking-cli
-rm -f /run/spark-booking/slurm_active.env /run/spark-booking/status.json
+rm -f /run/spark-booking/slurm_active.env /run/spark-booking/status.json /run/spark-booking/metrics.json /run/spark-booking/enforcer.pid
 
 udevadm control --reload-rules || true
 systemctl daemon-reload

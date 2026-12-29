@@ -16,10 +16,17 @@ try:
 except Exception:
     sys.exit(0)
 
+now = int(time.time())
+updated_at = int(s.get("updated_at") or 0)
+is_stale = updated_at > 0 and (now - updated_at) > 180
 web_url = s.get("web_url", "http://127.0.0.1:8080")
 act_user = s.get("active_username")
+act_disp = s.get("active_display_name") or act_user
 act_end = s.get("active_end_ts")
-rem_sec = int(s.get("active_remaining_sec") or 0)
+rem_sec = max(0, int(act_end) - now) if act_end else 0
+if act_end and rem_sec <= 0:
+    act_user = None
+    act_disp = None
 gpu_util = s.get("gpu_util_percent", 0)
 idle_min = int((s.get("gpu_idle_seconds") or 0) // 60)
 idle_cancel_min = int((s.get("gpu_idle_cancel_seconds") or 21600) // 60)
@@ -35,13 +42,15 @@ idle_cancel_h = round(idle_cancel_min / 60.0, 1)
 
 hostname = socket.gethostname()
 print(f"\033[1;36m================ {hostname} 资源预约状态 ================\033[0m")
+if is_stale:
+    print(f"\033[1;33m[提示]\033[0m 状态快照已超过 {now - updated_at} 秒未更新，可能存在滞后。")
 if act_user == me:
     print(f"\033[1;32m[已生效]\033[0m 你的预约生效中（至 {end_str}，剩余 {rem_h} 小时）：{booked_desc} / 独占 GPU")
     print(f"         GPU 利用率 {gpu_util}%，已连续空闲 {idle_min} 分钟（满 {idle_cancel_h:g} 小时自动释放并收回 GPU 权限）")
     if slurm_on:
         print("         已开启 Slurm 调度：可用 sbatch/srun 提交后台任务（断开连接不中断），也可直接交互使用 GPU。")
 elif act_user:
-    print(f"\033[1;33m[已有预约]\033[0m 当前预约人员：{act_user}（至 {end_str}，剩余 {rem_h} 小时）")
+    print(f"\033[1;33m[已有预约]\033[0m 当前预约人员：{act_disp}（至 {end_str}，剩余 {rem_h} 小时）")
     print(f"           你当前未预约（普通用户限 {unbooked_desc} / 无 GPU，连续在线不超过 {unbooked_max_h:g} 小时）")
     print(f"           如需使用 GPU，请前往预约平台预约其他时段：{web_url}")
 else:

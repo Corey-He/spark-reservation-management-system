@@ -1,4 +1,7 @@
+import contextlib
+import logging
 import pwd
+import re
 import sqlite3
 from pathlib import Path
 
@@ -7,45 +10,82 @@ from systemdspawner import SystemdSpawner
 from tornado import web
 
 BOOKING_DB = Path("/var/lib/spark-booking/booking.db")
+USERNAME_RE = re.compile(r"^[a-z][a-z0-9_-]{1,30}$")
+NON_LOGIN_SHELL_NAMES = {"nologin", "false", "sync", "halt", "shutdown"}
+EXCLUDED_SYSTEM_USERS = {"nobody", "slurm", "munge"}
+_LOG = logging.getLogger("spark-booking.jupyterhub")
+
+
+def _is_managed_human_user(username):
+    if not username or not USERNAME_RE.match(username):
+        return False
+    try:
+        entry = pwd.getpwnam(username)
+    except KeyError:
+        return False
+    shell_name = Path(entry.pw_shell or "").name
+    return (
+        1000 <= entry.pw_uid < 60000
+        and entry.pw_name not in EXCLUDED_SYSTEM_USERS
+        and shell_name not in NON_LOGIN_SHELL_NAMES
+    )
 
 
 def _load_booking_users():
     admins = set()
     disabled = set()
-    if BOOKING_DB.exists():
-        try:
-            conn = sqlite3.connect(str(BOOKING_DB), timeout=5.0)
+    managed = set()
+    if not BOOKING_DB.exists():
+        return admins, disabled, managed, True
+    try:
+        uri = f"file:{BOOKING_DB}?mode=ro"
+        with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
+            conn.execute("PRAGMA busy_timeout=5000;")
             for username, role, dis in conn.execute("SELECT username, role, disabled FROM users_meta"):
+                managed.add(username)
                 if dis:
                     disabled.add(username)
                 elif role == "admin":
                     admins.add(username)
-            conn.close()
-        except Exception:
-            pass
-    return admins, disabled
+        return admins, disabled, managed, True
+    except Exception as e:
+        _LOG.error("Failed to read spark-booking DB %s (fail-closed): %s", BOOKING_DB, e)
+        return set(), set(), set(), False
+
+
+def _is_user_allowed(username):
+    if not _is_managed_human_user(username):
+        return False, "仅允许托管的普通用户或管理员账号登录。"
+    _, disabled, _, db_ok = _load_booking_users()
+    if not db_ok:
+        return False, "预约系统用户库暂时不可用，已拒绝登录，请稍后重试。"
+    if username in disabled:
+        return False, "账号已被管理员禁用。"
+    return True, "ok"
 
 
 class SparkBookingPAMAuthenticator(PAMAuthenticator):
     """PAM authenticator synced dynamically with spark-booking disabled/admin state."""
 
     def check_allowed(self, username, authentication=None):
-        _, disabled = _load_booking_users()
-        if username in disabled:
-            return False
-        return True
+        ok, _ = _is_user_allowed(username)
+        return ok
 
     async def authenticate(self, handler, data):
         username = (data or {}).get("username", "").strip()
-        _, disabled = _load_booking_users()
-        if username in disabled:
-            self.log.warning("Blocked disabled spark-booking user login: %s", username)
+        ok, reason = _is_user_allowed(username)
+        if not ok:
+            self.log.warning("Blocked JupyterHub login for %s: %s", username, reason)
             return None
         return await super().authenticate(handler, data)
 
     async def post_auth_hook(self, authenticator, handler, authentication):
-        admins, disabled = _load_booking_users()
         uname = authentication.get("name")
+        if not _is_managed_human_user(uname):
+            raise web.HTTPError(403, "仅允许托管的普通用户或管理员账号登录。")
+        admins, disabled, _, db_ok = _load_booking_users()
+        if not db_ok:
+            raise web.HTTPError(503, "预约系统用户库暂时不可用，请稍后重试。")
         if uname in disabled:
             raise web.HTTPError(403, "账号已被管理员禁用。")
         authentication["admin"] = uname in admins
@@ -56,10 +96,10 @@ class SparkBookingSystemdSpawner(SystemdSpawner):
     """Run each user's JupyterLab server inside user-<uid>.slice so spark-booking limits always apply."""
 
     def start(self):
-        _, disabled = _load_booking_users()
         uname = self.user.name
-        if uname in disabled:
-            raise web.HTTPError(403, "账号已被管理员禁用，无法启动 JupyterLab。")
+        ok, reason = _is_user_allowed(uname)
+        if not ok:
+            raise web.HTTPError(403, reason)
         try:
             entry = pwd.getpwnam(uname)
         except KeyError:
@@ -70,7 +110,10 @@ class SparkBookingSystemdSpawner(SystemdSpawner):
     def get_env(self):
         env = super().get_env()
         uname = self.user.name
-        home = pwd.getpwnam(uname).pw_dir
+        try:
+            home = pwd.getpwnam(uname).pw_dir
+        except KeyError:
+            raise web.HTTPError(404, f"系统用户 {uname} 不存在。")
         env.update({
             "PATH": "/opt/conda/envs/jupyterhub/bin:/opt/conda/condabin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
             "CONDA_ENVS_PATH": f"{home}/.conda/envs:/opt/conda/envs",
@@ -98,14 +141,12 @@ c.JupyterHub.authenticator_class = SparkBookingPAMAuthenticator
 c.Authenticator.any_allow_config = True
 c.PAMAuthenticator.service = "login"
 c.PAMAuthenticator.open_sessions = False
-_init_admins, _ = _load_booking_users()
-c.Authenticator.admin_users = _init_admins
 
 
 def _check_disabled_hook(spawner):
-    _, disabled = _load_booking_users()
-    if spawner.user.name in disabled:
-        raise web.HTTPError(403, "账号已被管理员禁用。")
+    ok, reason = _is_user_allowed(spawner.user.name)
+    if not ok:
+        raise web.HTTPError(403, reason)
 
 
 c.Spawner.pre_spawn_hook = _check_disabled_hook
@@ -114,6 +155,7 @@ c.Spawner.pre_spawn_hook = _check_disabled_hook
 c.JupyterHub.spawner_class = SparkBookingSystemdSpawner
 c.SystemdSpawner.user_workingdir = "/home/{USERNAME}"
 c.SystemdSpawner.unit_name_template = "jupyter-{USERNAME}-singleuser"
+c.SystemdSpawner.unit_extra_properties = {"UMask": "0077"}
 c.SystemdSpawner.disable_user_sudo = True
 c.SystemdSpawner.default_url = "/lab"
 c.SystemdSpawner.isolate_tmp = False

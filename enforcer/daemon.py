@@ -23,15 +23,18 @@ from common.config import (
     load_config,
 )
 from common.db import (
+    checkpoint_wal,
     db_session,
     get_active_reservation,
     init_db,
     log_audit,
+    run_db_maintenance,
     sync_existing_human_users,
 )
 from common.sysops import (
     apply_gpu_acls,
     apply_slice_limits,
+    cancel_slurm_user_jobs,
     ensure_slurm_account_user,
     evict_unbooked_user,
     get_active_loginctl_users,
@@ -40,6 +43,7 @@ from common.sysops import (
     get_cpu_freq_ghz,
     get_gpu_status,
     get_host_sensors,
+    get_system_boot_time,
     get_system_stats,
     get_uid,
     get_user_pids,
@@ -99,12 +103,15 @@ class EnforcerDaemon:
         self._gpu_lock = threading.Lock()
         self.last_poll_ts = int(time.time())
         self.last_active_user: Optional[str] = self._read_last_active_user()
+        self._desired_acl_user: Optional[str] = self.last_active_user
+        self._force_reload_config: bool = False
+        self._last_maintenance_ts: int = 0
         self.last_active_res_id: Optional[int] = None
         self.last_slice_applied: Dict[int, str] = {}
         self.synced_slurm_users: Dict[str, str] = {}
         self._prev_cpu_totals: Optional[Tuple[int, int]] = None
         self._prev_user_cpu: Dict[int, Tuple[int, float]] = {}
-        self._metrics_history: Deque[Dict[str, Any]] = deque(maxlen=300)
+        self._metrics_history: Deque[Dict[str, Any]] = deque(maxlen=360)
 
     def _reload_config_if_changed(self, force: bool = False) -> None:
         cur_mtime = get_config_mtime_ns()
@@ -135,8 +142,27 @@ class EnforcerDaemon:
         self.wake_event.set()
 
     def _handle_sync(self, signum: int, frame: Any) -> None:
-        self._reload_config_if_changed(force=True)
+        self._force_reload_config = True
         self.wake_event.set()
+
+    def _safe_notify(
+        self,
+        event_type: str,
+        title: str,
+        content: str,
+        target_user: str = "",
+        at_users: Optional[list] = None,
+    ) -> None:
+        try:
+            self.notifier.notify(
+                event_type=event_type,
+                title=title,
+                content=content,
+                target_user=target_user,
+                at_users=at_users,
+            )
+        except Exception as e:
+            print(f"[enforcer] notify error ({event_type}): {e}", flush=True)
 
     def _write_pid(self) -> None:
         run_dir = get_run_dir()
@@ -161,6 +187,7 @@ class EnforcerDaemon:
             "updated_at": now,
             "web_url": get_web_public_url(self.cfg),
             "active_username": active_res["username"] if active_res else None,
+            "active_display_name": (active_res.get("display_name") or active_res["username"]) if active_res else None,
             "active_reservation_id": active_res["id"] if active_res else None,
             "active_start_ts": active_res["start_ts"] if active_res else None,
             "active_end_ts": active_res["end_ts"] if active_res else None,
@@ -189,21 +216,59 @@ class EnforcerDaemon:
 
     def _reclaim_user(self, username: str, reason: str, next_active_username: Optional[str]) -> None:
         quotas = self.cfg.get("quotas", {})
-        with db_session(immediate=True) as conn:
+        with db_session() as conn:
             row = conn.execute("SELECT * FROM users_meta WHERE username=?", (username,)).fetchone()
-            if not row:
-                return
-            is_admin = row["role"] == "admin"
-            uid = int(row["uid"])
-            target_quota = quotas["admin_unbooked"] if is_admin else quotas["user_unbooked"]
-            res = hard_reclaim_user(
-                username=username,
-                uid=uid,
-                is_admin=is_admin,
-                unbooked_quota=target_quota,
-                next_active_username=next_active_username,
-                reason=reason,
+            meta = dict(row) if row else None
+
+        if not meta:
+            slurm_res = cancel_slurm_user_jobs(username, wait_seconds=10.0)
+            with self._gpu_lock:
+                self._desired_acl_user = next_active_username
+                acl_ok, acl_msg = apply_gpu_acls(next_active_username)
+            with db_session(immediate=True) as conn:
+                log_audit(
+                    conn,
+                    "enforcer",
+                    "hard_reclaim",
+                    username,
+                    json.dumps(
+                        {
+                            "reason": reason,
+                            "user_missing_from_meta": True,
+                            "slurm_cancelled_jobs": slurm_res.get("cancelled", []),
+                            "slurm_remaining_jobs": slurm_res.get("remaining", 0),
+                            "acl_ok": acl_ok,
+                            "acl_msg": acl_msg,
+                        },
+                        ensure_ascii=False,
+                    ),
+                )
+            self._safe_notify(
+                event_type="hard_reclaim",
+                title=f"已释放资源：{username}",
+                content=(
+                    f"预约人员：`{username}`\n\n原因：{reason}\n\n"
+                    f"账号已从托管表移除，已取消 Slurm 作业并收回 GPU 权限。"
+                ),
+                target_user=username,
+                at_users=[username],
             )
+            return
+
+        is_admin = meta["role"] == "admin"
+        uid = int(meta["uid"])
+        target_quota = quotas["admin_unbooked"] if is_admin else quotas["user_unbooked"]
+        with self._gpu_lock:
+            self._desired_acl_user = next_active_username
+        res = hard_reclaim_user(
+            username=username,
+            uid=uid,
+            is_admin=is_admin,
+            unbooked_quota=target_quota,
+            next_active_username=next_active_username,
+            reason=reason,
+        )
+        with db_session(immediate=True) as conn:
             log_audit(
                 conn,
                 "enforcer",
@@ -211,9 +276,9 @@ class EnforcerDaemon:
                 username,
                 json.dumps({"reason": reason, **res}, ensure_ascii=False),
             )
-            self.last_slice_applied[uid] = "admin_unbooked" if is_admin else "user_unbooked"
+        self.last_slice_applied[uid] = "admin_unbooked" if is_admin else "user_unbooked"
         gpu_cleaned = len(res.get("gpu_termed", [])) + len(res.get("gpu_killed", []))
-        self.notifier.notify(
+        self._safe_notify(
             event_type="hard_reclaim",
             title=f"已释放资源：{username}",
             content=(
@@ -225,7 +290,11 @@ class EnforcerDaemon:
         )
 
     def run_once(self) -> None:
-        self._reload_config_if_changed()
+        if self._force_reload_config:
+            self._force_reload_config = False
+            self._reload_config_if_changed(force=True)
+        else:
+            self._reload_config_if_changed()
         now = int(time.time())
         delta = max(0, min(120, now - self.last_poll_ts))
         self.last_poll_ts = now
@@ -250,12 +319,13 @@ class EnforcerDaemon:
 
         reclaim_queue = []
         notify_queue = []
+        tty_notify_queue = []
 
         gpu: Dict[str, Any]
         with self._gpu_lock:
             gpu = get_gpu_status()
             # Re-lock /dev/nvidia* immediately because nvidia-smi/nvidia-modprobe may reset device modes to 0666.
-            pre_acl_ok, pre_acl_msg = apply_gpu_acls(self.last_active_user)
+            pre_acl_ok, pre_acl_msg = apply_gpu_acls(self._desired_acl_user)
             if not pre_acl_ok:
                 print(f"[enforcer] immediate post-nvidia-smi apply_gpu_acls failed: {pre_acl_msg}", flush=True)
         gpu_available = bool(gpu.get("available"))
@@ -363,10 +433,10 @@ class EnforcerDaemon:
                         ),
                         r["username"],
                     ))
-                    notify_user_ttys(
+                    tty_notify_queue.append((
                         r["username"],
                         f"你的预约 #{r['id']} 已生效（至 {_fmt_ts(r['end_ts'])}），已解锁 {booked_desc} / 独占 GPU。",
-                    )
+                    ))
 
             # 4. Pre-start and pre-end reminders
             if pre_start_sec > 0:
@@ -380,10 +450,10 @@ class EnforcerDaemon:
                 ).fetchall()
                 for r in rows:
                     conn.execute("UPDATE reservations SET warned_pre_start=1 WHERE id=?", (r["id"],))
-                    notify_user_ttys(
+                    tty_notify_queue.append((
                         r["username"],
                         f"你的预约 #{r['id']} 将于 {_fmt_ts(r['start_ts'])} 开始。",
-                    )
+                    ))
                     notify_queue.append((
                         "pre_start_remind",
                         f"预约即将开始：{r['username']}",
@@ -402,10 +472,10 @@ class EnforcerDaemon:
                 ).fetchall()
                 for r in rows:
                     conn.execute("UPDATE reservations SET warned_pre_end=1 WHERE id=?", (r["id"],))
-                    notify_user_ttys(
+                    tty_notify_queue.append((
                         r["username"],
                         f"注意：你的预约 #{r['id']} 将于 {_fmt_ts(r['end_ts'])} 到期，届时将收回 GPU 使用权限并清理运行中的计算任务，请及时保存结果。",
-                    )
+                    ))
                     notify_queue.append((
                         "pre_end_remind",
                         f"预约即将到期：{r['username']}",
@@ -445,11 +515,13 @@ class EnforcerDaemon:
                         act_user,
                         f"res#{active_res['id']} idle_seconds={new_idle}",
                     )
+                    act_disp = (active_res.get("display_name") or "").strip()
+                    act_label = f"{act_disp} ({act_user})" if (act_disp and act_disp != act_user) else act_user
                     notify_queue.append((
                         "gpu_idle_cancelled",
-                        f"GPU 空闲超 {idle_cancel_h} 小时，预约已自动释放：{act_user}",
+                        f"GPU 空闲超 {idle_cancel_h} 小时，预约已自动释放：{act_label}",
                         (
-                            f"预约 #{active_res['id']}（预约人员 `{act_user}`）连续空闲达到 "
+                            f"预约 #{active_res['id']}（预约人员 `{act_label}`）连续空闲达到 "
                             f"{round(new_idle / 3600, 2)} 小时，已自动取消并收回 GPU 使用权限、恢复默认资源限制。"
                         ),
                         act_user,
@@ -459,10 +531,10 @@ class EnforcerDaemon:
                 else:
                     if new_idle >= idle_warn_sec and new_warned == 0:
                         new_warned = 1
-                        notify_user_ttys(
+                        tty_notify_queue.append((
                             act_user,
                             f"提醒：你的预约 #{active_res['id']} 中 GPU 已连续空闲 {new_idle // 60} 分钟，满 {idle_cancel_h} 小时将自动释放并收回 GPU 权限。",
-                        )
+                        ))
                         notify_queue.append((
                             "gpu_idle_warn",
                             f"GPU 空闲提醒（已满 {idle_warn_h} 小时）：{act_user}",
@@ -495,6 +567,10 @@ class EnforcerDaemon:
             ).fetchone()
             next_res = dict(next_res_row) if next_res_row else None
 
+        # Update desired ACL owner BEFORE hard reclaims so telemetry thread never re-grants old user
+        with self._gpu_lock:
+            self._desired_acl_user = current_active_user
+
         # Update Slurm active state BEFORE hard reclaims so job_submit.lua locks immediately
         write_slurm_active_env(
             active_username=current_active_user,
@@ -502,71 +578,96 @@ class EnforcerDaemon:
             active_end_ts=int(active_res["end_ts"]) if active_res else None,
             web_url=get_web_public_url(self.cfg),
         )
+        for uname, msg in tty_notify_queue:
+            notify_user_ttys(uname, msg)
         for uname, reason in reclaim_queue:
             self._reclaim_user(uname, reason, next_active_username=current_active_user)
 
         for evt, title, content, target in notify_queue:
-            self.notifier.notify(evt, title, content, target_user=target, at_users=[target])
+            self._safe_notify(evt, title, content, target_user=target, at_users=[target])
 
         with self._gpu_lock:
+            self._desired_acl_user = current_active_user
             acl_ok, acl_msg = apply_gpu_acls(current_active_user)
             if not acl_ok:
                 print(f"[enforcer] apply_gpu_acls failed: {acl_msg}", flush=True)
         sync_slurm_partition(current_active_user)
         self.last_active_user = current_active_user
 
-        # Reconcile slices, disk quotas, and unbooked 6h login eviction
+        # Reconcile slices, disk quotas, and unbooked 6h login eviction (external ops outside DB tx)
         disk_quotas = get_all_disk_quotas(disk_mount)
         sessions_by_user = get_active_loginctl_users()
+        boot_ts = get_system_boot_time()
 
-        with db_session(immediate=True) as conn:
+        with db_session() as conn:
             users = [dict(r) for r in conn.execute("SELECT * FROM users_meta").fetchall()]
-            evict_queue = []
-            warn_notify_queue = []
+
+        active_usernames = {u["username"] for u in users}
+        active_uids = {int(u["uid"]) for u in users}
+        for stale_uid in [k for k in self.last_slice_applied if k not in active_uids]:
+            self.last_slice_applied.pop(stale_uid, None)
+        for stale_uid in [k for k in self._prev_user_cpu if k not in active_uids]:
+            self._prev_user_cpu.pop(stale_uid, None)
+        for stale_uname in [k for k in self.synced_slurm_users if k not in active_usernames]:
+            self.synced_slurm_users.pop(stale_uname, None)
+
+        unbooked_presence: Dict[str, bool] = {}
+        for u in users:
+            uname = u["username"]
+            uid = int(u["uid"])
+            is_admin = u["role"] == "admin"
+            if uname == current_active_user:
+                mode = "booked"
+                q_cfg = quotas["booked"]
+            elif is_admin:
+                mode = "admin_unbooked"
+                q_cfg = quotas["admin_unbooked"]
+            else:
+                mode = "user_unbooked"
+                q_cfg = quotas["user_unbooked"]
+
+            if self.last_slice_applied.get(uid) != mode:
+                ok_s, msg_s = apply_slice_limits(uid, q_cfg)
+                if ok_s:
+                    self.last_slice_applied[uid] = mode
+                else:
+                    print(f"[enforcer] slice {uname} ({uid}) failed: {msg_s}", flush=True)
+
+            dq_gb = int(u["disk_quota_gb"] or default_disk_gb)
+            cur_dq = disk_quotas.get(uname)
+            if cur_dq is None or cur_dq.get("hard_kb", 0) == 0:
+                set_disk_quota(uname, dq_gb, disk_soft_ratio, disk_mount)
+
+            if self.synced_slurm_users.get(uname) != u["role"]:
+                ok_sl, msg_sl = ensure_slurm_account_user(
+                    uname,
+                    is_admin=is_admin,
+                    default_account=slurm_default_acct,
+                )
+                if ok_sl:
+                    self.synced_slurm_users[uname] = u["role"]
+                else:
+                    print(f"[enforcer] sacctmgr sync {uname} failed: {msg_sl}", flush=True)
+
+            if not (is_admin or uname == current_active_user):
+                has_session = bool(sessions_by_user.get(uname))
+                has_procs = bool(get_user_pids(uid))
+                unbooked_presence[uname] = has_session or has_procs
+
+        evict_queue = []
+        warn_notify_queue = []
+        warn_tty_queue = []
+        with db_session(immediate=True) as conn:
+            if boot_ts is not None:
+                conn.execute("DELETE FROM unbooked_sessions WHERE last_seen_ts < ?", (boot_ts,))
             for u in users:
                 uname = u["username"]
                 uid = int(u["uid"])
                 is_admin = u["role"] == "admin"
-                if uname == current_active_user:
-                    mode = "booked"
-                    q_cfg = quotas["booked"]
-                elif is_admin:
-                    mode = "admin_unbooked"
-                    q_cfg = quotas["admin_unbooked"]
-                else:
-                    mode = "user_unbooked"
-                    q_cfg = quotas["user_unbooked"]
-
-                if self.last_slice_applied.get(uid) != mode:
-                    ok_s, msg_s = apply_slice_limits(uid, q_cfg)
-                    if ok_s:
-                        self.last_slice_applied[uid] = mode
-                    else:
-                        print(f"[enforcer] slice {uname} ({uid}) failed: {msg_s}", flush=True)
-
-                dq_gb = int(u["disk_quota_gb"] or default_disk_gb)
-                cur_dq = disk_quotas.get(uname)
-                if cur_dq is None or cur_dq.get("hard_kb", 0) == 0:
-                    set_disk_quota(uname, dq_gb, disk_soft_ratio, disk_mount)
-
-                if self.synced_slurm_users.get(uname) != u["role"]:
-                    ok_sl, msg_sl = ensure_slurm_account_user(
-                        uname,
-                        is_admin=is_admin,
-                        default_account=slurm_default_acct,
-                    )
-                    if ok_sl:
-                        self.synced_slurm_users[uname] = u["role"]
-                    else:
-                        print(f"[enforcer] sacctmgr sync {uname} failed: {msg_sl}", flush=True)
-
                 if is_admin or uname == current_active_user:
                     conn.execute("DELETE FROM unbooked_sessions WHERE username=?", (uname,))
                     continue
-
-                has_session = bool(sessions_by_user.get(uname))
-                has_procs = bool(get_user_pids(uid))
-                if not (has_session or has_procs):
+                if not unbooked_presence.get(uname):
                     conn.execute("DELETE FROM unbooked_sessions WHERE username=?", (uname,))
                     continue
 
@@ -595,10 +696,10 @@ class EnforcerDaemon:
                     else:
                         if elapsed >= unbooked_warn_sec and warned == 0:
                             warned = 1
-                            notify_user_ttys(
+                            warn_tty_queue.append((
                                 uname,
                                 f"提醒：你当前未预约登录，已连续在线 {elapsed // 60} 分钟，满 {unbooked_max_h} 小时将自动退出并清理运行中的程序。",
-                            )
+                            ))
                             warn_notify_queue.append((
                                 "unbooked_login_warn",
                                 f"未预约在线时长提醒：{uname}",
@@ -610,12 +711,14 @@ class EnforcerDaemon:
                             (warned, now, uname),
                         )
 
+        for uname, msg in warn_tty_queue:
+            notify_user_ttys(uname, msg)
         for evt, title, content, target in warn_notify_queue:
-            self.notifier.notify(evt, title, content, target_user=target, at_users=[target])
+            self._safe_notify(evt, title, content, target_user=target, at_users=[target])
 
         for uname, uid, elapsed in evict_queue:
             res = evict_unbooked_user(uname, uid)
-            self.notifier.notify(
+            self._safe_notify(
                 event_type="unbooked_evicted",
                 title=f"已自动退出未预约超时用户：{uname}",
                 content=(
@@ -628,13 +731,30 @@ class EnforcerDaemon:
 
         self._write_status_json(active_res, next_res, gpu, now)
 
+        # Periodic lightweight DB retention & WAL checkpoint (every 6 hours)
+        if now - self._last_maintenance_ts >= 6 * 3600:
+            self._last_maintenance_ts = now
+            try:
+                notif_days = int(pol.get("notification_retention_days", 180))
+                audit_days = int(pol.get("audit_retention_days", 0))
+                with db_session(immediate=True) as conn:
+                    run_db_maintenance(
+                        conn,
+                        now=now,
+                        notification_retention_days=notif_days,
+                        audit_retention_days=audit_days,
+                    )
+                checkpoint_wal()
+            except Exception as e:
+                print(f"[enforcer] db maintenance error: {e}", flush=True)
+
     def collect_metrics_sample(self, now: Optional[int] = None) -> Dict[str, Any]:
         ts = int(time.time()) if now is None else int(now)
         mono = time.monotonic()
 
         with self._gpu_lock:
             gpu = get_gpu_status()
-            pre_acl_ok, pre_acl_msg = apply_gpu_acls(self.last_active_user)
+            pre_acl_ok, pre_acl_msg = apply_gpu_acls(self._desired_acl_user)
             if not pre_acl_ok:
                 print(f"[telemetry] post-nvidia-smi apply_gpu_acls failed: {pre_acl_msg}", flush=True)
 
@@ -758,11 +878,13 @@ class EnforcerDaemon:
         if self.stop_event.wait(timeout=0.4):
             return
         while not self.stop_event.is_set():
+            t0 = time.monotonic()
             try:
                 self.collect_metrics_sample()
             except Exception as e:
                 print(f"[enforcer] telemetry error: {e}", flush=True)
-            self.stop_event.wait(timeout=3.0)
+            wait_sec = max(0.5, 3.0 - (time.monotonic() - t0))
+            self.stop_event.wait(timeout=wait_sec)
 
     def run_forever(self) -> None:
         self._write_pid()
@@ -778,13 +900,13 @@ class EnforcerDaemon:
         print("[enforcer] started", flush=True)
         try:
             while not self.stop_event.is_set():
+                self.wake_event.clear()
                 try:
                     self.run_once()
                 except Exception as e:
                     print(f"[enforcer] tick error: {e}", flush=True)
                 interval = max(5, int(self.cfg.get("policy", {}).get("poll_interval_seconds", 30)))
                 self.wake_event.wait(timeout=interval)
-                self.wake_event.clear()
         finally:
             self.stop_event.set()
             telemetry_thread.join(timeout=2.0)

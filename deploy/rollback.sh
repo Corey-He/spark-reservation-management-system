@@ -123,7 +123,7 @@ if [ "${DRY_RUN}" -eq 1 ]; then
 fi
 
 # Always create a safety checkpoint before modifying live system
-SAFETY_ID="$(bash "${SCRIPT_DIR}/checkpoint.sh" create pre-rollback)"
+SAFETY_ID="$(bash "${SCRIPT_DIR}/checkpoint.sh" create pre-rollback | tail -n 1)"
 echo "[rollback] created safety checkpoint: ${SAFETY_ID}"
 
 # Stop application services cleanly before swapping files
@@ -161,8 +161,10 @@ if [ "${RESTORE_DB}" -eq 1 ] && [ -f "${CP_DIR}/booking.db" ]; then
   rm -f /var/lib/spark-booking/booking.db-wal /var/lib/spark-booking/booking.db-shm
   cp -a "${CP_DIR}/booking.db" /var/lib/spark-booking/booking.db
   chown root:root /var/lib/spark-booking/booking.db
-  chmod 0644 /var/lib/spark-booking/booking.db
+  chmod 0600 /var/lib/spark-booking/booking.db
 fi
+
+rm -f /run/spark-booking/enforcer.pid /run/spark-booking/slurm_active.env
 
 if command -v udevadm >/dev/null 2>&1; then
   udevadm control --reload-rules || true

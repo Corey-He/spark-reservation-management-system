@@ -36,7 +36,7 @@ quotas:
 
 policy:
   max_booking_hours_normal: 48
-  max_advance_days: 7
+  max_advance_days: 14
   min_booking_minutes: 15
   gpu_idle_warn_minutes: 300      # 5 小时预警
   gpu_idle_cancel_minutes: 360    # 6 小时自动取消并硬回收

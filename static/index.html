@@ -4,161 +4,168 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Spark GPU 服务器预约系统</title>
-  <link rel="stylesheet" href="/static/style.css?v=20261229f" />
+  <link rel="stylesheet" href="/static/style.css?v=20261229m" />
 </head>
 <body>
-  <!-- 登录页 -->
-  <div id="login-view" class="login-page">
-    <header class="global-nav">
-      <div class="nav-inner">
-        <div class="global-nav-left">
-          <svg class="brand-glyph" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <!-- 登录页：单屏居中 macOS / iCloud 风格 -->
+  <div id="login-view" class="login-wrap">
+    <div class="login-card">
+      <div class="login-brand">
+        <div class="app-icon lg" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
             <rect x="6" y="6" width="12" height="12" rx="3"></rect>
             <path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"></path>
+            <rect x="9.5" y="9.5" width="5" height="5" rx="1"></rect>
           </svg>
-          <span class="global-brand-text">Spark GPU</span>
         </div>
-        <div class="global-nav-right">
-          <span class="global-nav-meta">课题组算力预约平台</span>
-        </div>
+        <h1>Spark GPU 服务器预约系统</h1>
+        <p class="subtitle">使用服务器 Linux 账号登录，清晰预约算力时段与监控资源</p>
       </div>
-    </header>
-
-    <section class="tile-light login-hero">
-      <div class="section-inner login-hero-inner">
-        <h1 class="display-lg">Spark GPU 预约平台</h1>
-        <p class="lead-copy">使用服务器 Linux 账号登录，清晰预约 GPU 计算时段</p>
-        <div class="utility-card login-card">
-          <form id="login-form">
-            <div class="field-group">
-              <label for="login-user">用户名</label>
-              <input id="login-user" type="text" placeholder="请输入服务器用户名" autocomplete="username" required />
-            </div>
-            <div class="field-group">
-              <label for="login-pass">密码</label>
-              <input id="login-pass" type="password" placeholder="请输入登录密码" autocomplete="current-password" required />
-            </div>
-            <div id="login-error" class="error-msg hidden"></div>
-            <button type="submit" class="btn btn-primary btn-full login-submit">登录</button>
-          </form>
+      <form id="login-form">
+        <div class="field-group">
+          <label for="login-user">用户名</label>
+          <input id="login-user" type="text" placeholder="请输入服务器用户名" autocomplete="username" required />
         </div>
-      </div>
-    </section>
-
-    <section class="tile-parchment login-rules-band">
-      <div class="section-inner">
-        <div class="login-rules-grid" id="login-tips">
-          <div class="utility-card rule-card">
-            <div class="rule-card-label">预约生效期间</div>
-            <div class="rule-card-value">独占 GPU</div>
-            <div class="rule-card-desc">解锁 <strong>16 核 CPU / 100 GB 内存</strong>，支持交互式运行与后台任务。</div>
-          </div>
-          <div class="utility-card rule-card">
-            <div class="rule-card-label">未预约登录期间</div>
-            <div class="rule-card-value">1 核 CPU / 1 GB</div>
-            <div class="rule-card-desc">暂不可用 GPU，适合编辑代码与传输文件，单次连续在线不超过 <strong>6 小时</strong>。</div>
-          </div>
-          <div class="utility-card rule-card">
-            <div class="rule-card-label">个人磁盘空间</div>
-            <div class="rule-card-value">默认 300 GB</div>
-            <div class="rule-card-desc">独立个人目录（<code>/home/用户名</code>），与他人相互隔离、无法查看。</div>
-          </div>
+        <div class="field-group">
+          <label for="login-pass">密码</label>
+          <input id="login-pass" type="password" placeholder="请输入登录密码" autocomplete="current-password" required />
         </div>
+        <div id="login-error" class="error-msg hidden"></div>
+        <button type="submit" class="btn btn-primary btn-full login-submit">登录系统</button>
+      </form>
+      <div class="login-tips" id="login-tips">
+        <div>• 预约生效期间：<strong>独占 GPU，解锁 16 核 CPU / 100 GB 内存</strong></div>
+        <div>• 未预约登录期间：<strong>1 核 CPU / 1 GB 内存</strong>（无 GPU，单次 ≤ 6 小时）</div>
+        <div>• 个人磁盘空间：<strong>默认 300 GB</strong>（<code>/home/用户名</code> 独立隔离）</div>
       </div>
-    </section>
-
-    <footer class="site-footer">
-      <div class="section-inner">Spark GPU 服务器预约系统 · 仅限课题组内部账号使用</div>
-    </footer>
+      <div class="login-footnote">仅限课题组内部账号使用</div>
+    </div>
   </div>
 
-  <!-- 主界面 -->
+  <!-- 主界面：单层毛玻璃顶栏 + 4 套差异化高级配色工作区 -->
   <div id="app-view" class="hidden">
-    <!-- 1. 极简纯黑 global-nav (40px) -->
-    <header class="global-nav">
-      <div class="nav-inner">
-        <div class="global-nav-left">
-          <svg class="brand-glyph" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <rect x="6" y="6" width="12" height="12" rx="3"></rect>
-            <path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"></path>
-          </svg>
-          <span class="global-brand-text">Spark GPU</span>
-          <span class="global-hw-meta" id="hardware-tag"></span>
+    <header class="app-topbar">
+      <div class="nav-inner topbar-inner">
+        <div class="topbar-left">
+          <div class="app-icon sm" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="6" y="6" width="12" height="12" rx="3"></rect>
+              <path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"></path>
+            </svg>
+          </div>
+          <span class="brand-title">Spark GPU</span>
+          <span class="hw-pill" id="hardware-tag"><span class="hw-live-dot"></span>GPU · 加载中</span>
         </div>
-        <div class="global-nav-right">
-          <a id="btn-jupyterhub" class="global-link-dark" href="#" target="_blank" rel="noopener">JupyterHub</a>
-          <span id="whoami-badge" class="global-user-text"></span>
-          <button id="btn-logout" type="button" class="global-logout-btn">退出</button>
+
+        <nav class="topbar-center" aria-label="主工作区导航">
+          <div class="tabs" role="tablist">
+            <button type="button" class="tab active" data-tab="calendar" role="tab">
+              <span class="tab-dot dot-calendar" aria-hidden="true"></span>
+              <span>预约日历</span>
+            </button>
+            <button type="button" class="tab" data-tab="mine" role="tab">
+              <span class="tab-dot dot-mine" aria-hidden="true"></span>
+              <span>我的预约</span>
+            </button>
+            <button type="button" class="tab hidden" id="tab-btn-admin" data-tab="admin" role="tab">
+              <span class="tab-dot dot-admin" aria-hidden="true"></span>
+              <span>管理后台</span>
+              <span id="pending-badge" class="pill-count hidden">0</span>
+            </button>
+          </div>
+        </nav>
+
+        <div class="topbar-right">
+          <a id="btn-jupyterhub" class="btn btn-pearl btn-sm pill-link" href="#" target="_blank" rel="noopener">
+            <span>JupyterHub</span>
+            <svg class="inline-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M7 17 17 7M9 7h8v8"></path>
+            </svg>
+          </a>
+          <span id="whoami-badge" class="user-badge"></span>
+          <button id="btn-self-password" type="button" class="btn btn-ghost-subtle btn-sm">改密</button>
+          <button id="btn-logout" type="button" class="btn btn-ghost-subtle btn-sm">退出</button>
         </div>
       </div>
     </header>
 
-    <!-- 2. 吸顶毛玻璃副导航 (54px) -->
-    <nav class="sub-nav-frosted" aria-label="主导航">
-      <div class="nav-inner sub-nav-inner">
-        <div class="sub-nav-title">预约平台</div>
-        <div class="tabs" role="tablist">
-          <button type="button" class="tab active" data-tab="calendar">预约日历</button>
-          <button type="button" class="tab" data-tab="mine">我的预约</button>
-          <button type="button" class="tab" data-tab="monitor">性能监控</button>
-          <button type="button" class="tab hidden" id="tab-btn-admin" data-tab="admin">管理后台 <span id="pending-badge" class="pill-count hidden">0</span></button>
-        </div>
-      </div>
-    </nav>
-
-    <!-- 3. 干净舒朗的羊皮纸主画布 -->
     <main class="workspace-canvas">
-      <div class="section-inner">
+      <div class="section-inner workspace-inner">
 
-        <!-- Tab 1: 预约日历 -->
+        <!-- Tab 1: 预约日历（晴空钴蓝）+ 右侧性能监控（冰川青岚） -->
         <section id="tab-calendar" class="tab-panel">
           <div class="calendar-workspace">
             <div class="calendar-left-col">
               <div class="kpi-row-compact" id="status-cards">
-                <div class="utility-card kpi-card-compact">
-                  <div class="card-label">当前预约人员</div>
+                <div class="surface-card kpi-card-compact kpi-tone-blue">
+                  <div class="kpi-top">
+                    <span class="card-label">当前预约人员</span>
+                    <span class="kpi-icon blue" aria-hidden="true">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                        <circle cx="12" cy="8" r="4"></circle>
+                        <path d="M4.5 20a7.5 7.5 0 0 1 15 0"></path>
+                      </svg>
+                    </span>
+                  </div>
                   <div class="card-value" id="stat-owner">加载中</div>
                   <div class="card-sub" id="stat-owner-sub">--</div>
                 </div>
-                <div class="utility-card kpi-card-compact">
-                  <div class="card-label">GPU 实时状态</div>
+
+                <div class="surface-card kpi-card-compact kpi-tone-green">
+                  <div class="kpi-top">
+                    <span class="card-label">GPU 实时状态</span>
+                    <span class="kpi-icon green" aria-hidden="true">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                        <rect x="6" y="6" width="12" height="12" rx="2.5"></rect>
+                        <path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"></path>
+                      </svg>
+                    </span>
+                  </div>
                   <div class="card-value" id="stat-gpu">--</div>
+                  <div class="progress-track"><div id="stat-gpu-bar" class="progress-fill gpu-fill"></div></div>
                   <div class="card-sub" id="stat-gpu-sub">--</div>
                 </div>
-                <div class="utility-card kpi-card-compact">
-                  <div class="card-label" id="stat-budget-label">我的预约时长</div>
+
+                <div class="surface-card kpi-card-compact kpi-tone-indigo">
+                  <div class="kpi-top">
+                    <span class="card-label" id="stat-budget-label">我的预约时长</span>
+                    <span class="kpi-icon indigo" aria-hidden="true">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                        <circle cx="12" cy="12" r="9"></circle>
+                        <path d="M12 7v5l3.5 2"></path>
+                      </svg>
+                    </span>
+                  </div>
                   <div class="card-value" id="stat-budget">--</div>
                   <div class="card-sub" id="stat-budget-sub">--</div>
                 </div>
-                <div class="utility-card kpi-card-compact">
-                  <div class="card-label">个人磁盘空间</div>
+
+                <div class="surface-card kpi-card-compact kpi-tone-teal">
+                  <div class="kpi-top">
+                    <span class="card-label">个人磁盘空间</span>
+                    <span class="kpi-icon teal" aria-hidden="true">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                        <rect x="3" y="5" width="18" height="14" rx="3"></rect>
+                        <path d="M3 13h18M7 16h.01M10.5 16h.01"></path>
+                      </svg>
+                    </span>
+                  </div>
                   <div class="card-value" id="stat-disk">--</div>
                   <div class="progress-track"><div id="stat-disk-bar" class="progress-fill"></div></div>
                   <div class="card-sub" id="stat-disk-sub">--</div>
                 </div>
               </div>
 
-              <div class="utility-card panel calendar-panel">
+              <div class="surface-card panel calendar-panel">
                 <div class="panel-head cal-head">
                   <div class="cal-title-row">
-                    <h2>预约日历</h2>
+                    <div class="cal-title-group">
+                      <h2>预约日历</h2>
+                      <span id="cal-range" class="cal-range-badge">未来 14 天</span>
+                      <span class="fine-print muted cal-hint">点右上角 + 预约，或点已有预约查看详情</span>
+                    </div>
                     <div class="cal-toolbar">
-                      <div class="chip-group" role="group" aria-label="日历视图切换">
-                        <button type="button" class="seg-btn active" data-view="week">7 天</button>
-                        <button type="button" class="seg-btn" data-view="twoWeeks">14 天</button>
-                        <button type="button" class="seg-btn" data-view="month">月视图</button>
-                      </div>
-                      <button type="button" class="btn btn-pearl btn-sm" id="cal-today">今天</button>
-                      <div class="cal-pager">
-                        <button type="button" class="btn btn-circle-icon" id="cal-prev" title="上一页" aria-label="上一页">
-                          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"></path></svg>
-                        </button>
-                        <span id="cal-range" class="cal-range-label"></span>
-                        <button type="button" class="btn btn-circle-icon" id="cal-next" title="下一页" aria-label="下一页">
-                          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"></path></svg>
-                        </button>
-                      </div>
-                      <input type="date" id="cal-jump-date" class="date-jump" title="跳转到指定日期" aria-label="跳转到指定日期" />
+                      <button type="button" class="btn btn-primary btn-sm" id="btn-cal-next-free">最近空档预约</button>
                       <button type="button" class="btn btn-pearl btn-sm" id="cal-refresh">刷新</button>
                     </div>
                   </div>
@@ -170,81 +177,201 @@
                     <span class="fine-print muted cal-updated" id="cal-updated-at"></span>
                   </div>
                 </div>
-                <div id="calendar-list" class="calendar-grid"></div>
+                <div id="calendar-list" class="calendar-grid grid-14d"></div>
+              </div>
+
+              <!-- 底部紧凑栏：Slurm 队列 + 预约与资源规则 -->
+              <div class="calendar-bottom-dock" id="calendar-bottom-dock">
+                <div class="surface-card slurm-card" id="slurm-card">
+                  <div class="slurm-empty-line" id="slurm-empty-line">
+                    <span class="slurm-dot" aria-hidden="true"></span>
+                    <span class="muted">当前无运行或排队中的 Slurm 后台任务</span>
+                    <span class="fine-print muted slurm-hist-tip"><code>sacct</code> 查询历史</span>
+                  </div>
+                  <div id="slurm-table-section" class="hidden">
+                    <div class="panel-head slurm-head">
+                      <h2>Slurm 后台任务队列</h2>
+                      <span class="fine-print muted">历史任务可用 <code>sacct</code> 查询</span>
+                    </div>
+                    <div class="table-wrap slurm-table-wrap">
+                      <table>
+                        <thead>
+                          <tr>
+                            <th>任务编号</th><th>提交人</th><th>任务名称</th><th>状态</th><th>已运行 / 上限</th><th>申请资源</th><th>节点 / 原因</th>
+                          </tr>
+                        </thead>
+                        <tbody id="slurm-tbody"></tbody>
+                      </table>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="surface-card rules-dock">
+                  <div class="rules-dock-head">
+                    <span class="rules-dock-title">预约与资源规则</span>
+                    <span class="window-pill" id="booking-window-pill">未来 14 天内可约</span>
+                  </div>
+                  <div class="rules-mini" id="rules-mini">
+                    <div>• 最多可预约未来 <strong>14 天内</strong>，不可选过去时间。</div>
+                    <div>• 生效后独占 GPU，支持 <code>sbatch</code>/<code>srun</code>。</div>
+                    <div>• GPU 空闲 <strong>5 小时</strong>提醒，满 <strong>6 小时</strong>自动释放。</div>
+                    <div>• 未预约普通用户无 GPU，单次在线 ≤ <strong>6 小时</strong>。</div>
+                  </div>
+                </div>
               </div>
             </div>
 
-            <aside class="booking-aside">
-              <div class="utility-card panel booking-box" id="booking-box">
-                <h2>新建预约</h2>
-                <form id="book-form">
-                  <label for="book-start">开始时间</label>
-                  <input id="book-start" type="datetime-local" required />
-                  <div class="quick-btns" id="start-quick-btns">
-                    <button type="button" class="btn chip" data-start-mode="now">现在</button>
-                    <button type="button" class="btn chip hidden" id="btn-start-after-active" data-start-mode="after_active">接档</button>
-                    <button type="button" class="btn chip" data-start-mode="tomorrow_9">明早 9:00</button>
+            <!-- 右侧：冰川青岚 性能监控侧栏 -->
+            <aside class="monitor-aside" aria-label="实时性能监控">
+              <div class="surface-card monitor-panel">
+                <div class="monitor-panel-head">
+                  <div class="monitor-head-top">
+                    <div class="monitor-head-title">
+                      <h2>性能监控</h2>
+                      <div class="monitor-status">
+                        <span class="live-dot" id="monitor-live-dot"></span>
+                        <span id="monitor-status-text">每 3 秒更新</span>
+                      </div>
+                    </div>
+                    <div class="monitor-head-actions">
+                      <button type="button" class="btn btn-pearl btn-xs" id="btn-monitor-pause">暂停</button>
+                      <button type="button" class="btn btn-pearl btn-xs" id="btn-monitor-refresh">刷新</button>
+                    </div>
+                  </div>
+                  <div class="monitor-head-sub">
+                    <div class="chip-group monitor-window-group" id="monitor-window-bar" role="group" aria-label="时间窗口">
+                      <button type="button" class="seg-btn" data-min="3">3 分钟</button>
+                      <button type="button" class="seg-btn active" data-min="5">5 分钟</button>
+                      <button type="button" class="seg-btn" data-min="15">15 分钟</button>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="charts-grid-sidebar" id="charts-grid">
+                  <div class="surface-card chart-card" data-chart="cpu">
+                    <div class="chart-head">
+                      <div class="chart-title"><span class="series-dot" style="background:#0284c7"></span>CPU 使用率</div>
+                      <div class="chart-val-row">
+                        <span class="chart-val" id="chart-val-cpu">--</span>
+                        <span class="chart-sub" id="chart-sub-cpu">--</span>
+                      </div>
+                    </div>
+                    <div class="chart-canvas" id="chart-box-cpu"></div>
                   </div>
 
-                  <label for="book-end">结束时间</label>
-                  <input id="book-end" type="datetime-local" required />
-                  <div class="quick-btns" id="dur-quick-btns">
-                    <button type="button" class="btn chip" data-dur="2">2h</button>
-                    <button type="button" class="btn chip" data-dur="4">4h</button>
-                    <button type="button" class="btn chip" data-dur="8">8h</button>
-                    <button type="button" class="btn chip" data-dur="12">12h</button>
-                    <button type="button" class="btn chip" data-dur="24">24h</button>
-                    <button type="button" class="btn chip" data-dur="48">48h</button>
+                  <div class="surface-card chart-card" data-chart="gpu">
+                    <div class="chart-head">
+                      <div class="chart-title"><span class="series-dot" style="background:#059669"></span>GPU 使用率</div>
+                      <div class="chart-val-row">
+                        <span class="chart-val" id="chart-val-gpu">--</span>
+                        <span class="chart-sub" id="chart-sub-gpu">--</span>
+                      </div>
+                    </div>
+                    <div class="chart-canvas" id="chart-box-gpu"></div>
                   </div>
 
-                  <label for="book-purpose">用途备注</label>
-                  <textarea id="book-purpose" rows="2" placeholder="可选，超上限审批时请写明原因"></textarea>
-                  <div id="book-duration-preview" class="preview-box hidden"></div>
-                  <div id="book-msg" class="msg-box hidden"></div>
-                  <button type="submit" class="btn btn-primary btn-full" id="btn-book-submit">提交预约</button>
-                </form>
-
-                <details class="rules-disclosure">
-                  <summary>查看预约与资源规则</summary>
-                  <div class="rules-mini" id="rules-mini">
-                    <div>• 最多仅可预约当前时间起未来 <strong>7 天内</strong>的时段，不允许预约过去时间。</div>
-                    <div>• 预约生效后独占 GPU，可使用 <code>sbatch</code>/<code>srun</code> 提交后台任务。</div>
-                    <div>• GPU 连续空闲 <strong>5 小时</strong>提醒，满 <strong>6 小时</strong>自动释放并收回权限。</div>
-                    <div>• 到期或提前结束时，自动停止运行中的任务并恢复默认限制。</div>
-                    <div>• 未预约普通用户暂不可用 GPU，单次连续在线不超过 <strong>6 小时</strong>。</div>
+                  <div class="surface-card chart-card" data-chart="temp">
+                    <div class="chart-head">
+                      <div class="chart-title-line">
+                        <span class="chart-title">温度</span>
+                        <span class="chart-legend" id="chart-leg-temp"></span>
+                      </div>
+                      <div class="chart-val-row">
+                        <span class="chart-val" id="chart-val-temp">--</span>
+                        <span class="chart-sub" id="chart-sub-temp">--</span>
+                      </div>
+                    </div>
+                    <div class="chart-canvas" id="chart-box-temp"></div>
                   </div>
-                </details>
+
+                  <div class="surface-card chart-card" data-chart="power">
+                    <div class="chart-head">
+                      <div class="chart-title-line">
+                        <span class="chart-title">实时功耗</span>
+                        <span class="chart-legend" id="chart-leg-power"></span>
+                      </div>
+                      <div class="chart-val-row">
+                        <span class="chart-val" id="chart-val-power">--</span>
+                        <span class="chart-sub" id="chart-sub-power">--</span>
+                      </div>
+                    </div>
+                    <div class="chart-canvas" id="chart-box-power"></div>
+                  </div>
+
+                  <div class="surface-card chart-card" data-chart="mem">
+                    <div class="chart-head">
+                      <div class="chart-title"><span class="series-dot" style="background:#4f46e5"></span>统一内存</div>
+                      <div class="chart-val-row">
+                        <span class="chart-val" id="chart-val-mem">--</span>
+                        <span class="chart-sub" id="chart-sub-mem">--</span>
+                      </div>
+                    </div>
+                    <div class="chart-canvas" id="chart-box-mem"></div>
+                  </div>
+
+                  <div class="surface-card chart-card" data-chart="fan">
+                    <div class="chart-head">
+                      <div class="chart-title"><span class="series-dot" style="background:#0d9488"></span>风扇转速</div>
+                      <div class="chart-val-row">
+                        <span class="chart-val" id="chart-val-fan">--</span>
+                        <span class="chart-sub" id="chart-sub-fan">--</span>
+                      </div>
+                    </div>
+                    <div class="chart-canvas" id="chart-box-fan"></div>
+                  </div>
+                </div>
               </div>
             </aside>
           </div>
-
-          <div class="utility-card slurm-card mt-20" id="slurm-card">
-            <div class="slurm-empty-line" id="slurm-empty-line">
-              <span class="muted">当前无运行或排队中的 Slurm 后台任务</span>
-              <span class="fine-print muted">历史任务可用 <code>sacct</code> 查询</span>
-            </div>
-            <div id="slurm-table-section" class="hidden">
-              <div class="panel-head">
-                <h2>Slurm 后台任务队列</h2>
-                <span class="fine-print muted">历史任务可用 <code>sacct</code> 查询</span>
-              </div>
-              <div class="table-wrap">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>任务编号</th><th>提交人</th><th>任务名称</th><th>状态</th><th>已运行 / 上限</th><th>申请资源</th><th>节点 / 原因</th>
-                    </tr>
-                  </thead>
-                  <tbody id="slurm-tbody"></tbody>
-                </table>
-              </div>
-            </div>
-          </div>
+          <div class="chart-tooltip hidden" id="chart-tooltip"></div>
         </section>
 
-        <!-- Tab 2: 我的预约 -->
+        <!-- Tab 2: 我的预约（温润象牙 × 苍青 Warm Alabaster & Deep Jade Teal） -->
         <section id="tab-mine" class="tab-panel hidden">
-          <div class="utility-card panel">
+          <div class="mine-summary-row">
+            <div class="surface-card kpi-card-compact mine-kpi kpi-tone-green">
+              <div class="kpi-top">
+                <span class="card-label">当前生效</span>
+                <span class="kpi-icon green" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 7"></path></svg>
+                </span>
+              </div>
+              <div class="card-value" id="mine-stat-active">--</div>
+              <div class="card-sub" id="mine-stat-active-sub">--</div>
+            </div>
+            <div class="surface-card kpi-card-compact mine-kpi kpi-tone-teal">
+              <div class="kpi-top">
+                <span class="card-label">待使用预约</span>
+                <span class="kpi-icon teal" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="17" rx="3"></rect><path d="M8 2v4M16 2v4M3 10h18"></path></svg>
+                </span>
+              </div>
+              <div class="card-value" id="mine-stat-upcoming">--</div>
+              <div class="card-sub" id="mine-stat-upcoming-sub">--</div>
+            </div>
+            <div class="surface-card kpi-card-compact mine-kpi kpi-tone-amber">
+              <div class="kpi-top">
+                <span class="card-label">待审批申请</span>
+                <span class="kpi-icon amber" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"></circle><path d="M12 7v5l3 2"></path></svg>
+                </span>
+              </div>
+              <div class="card-value" id="mine-stat-pending">--</div>
+              <div class="card-sub" id="mine-stat-pending-sub">--</div>
+            </div>
+            <div class="surface-card kpi-card-compact mine-kpi kpi-tone-indigo">
+              <div class="kpi-top">
+                <span class="card-label">在约总时长</span>
+                <span class="kpi-icon indigo" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19h16M7 16V9M12 16V5M17 16v-4"></path></svg>
+                </span>
+              </div>
+              <div class="card-value" id="mine-stat-quota">--</div>
+              <div class="card-sub" id="mine-stat-quota-sub">--</div>
+            </div>
+          </div>
+
+          <div class="surface-card panel mine-panel">
             <div class="panel-head">
               <h2>我的预约记录</h2>
               <div class="cal-toolbar">
@@ -254,10 +381,11 @@
                   <button type="button" class="seg-btn" data-mine-filter="pending">待审批</button>
                   <button type="button" class="seg-btn" data-mine-filter="history">历史记录</button>
                 </div>
+                <button type="button" class="btn btn-primary btn-sm" id="btn-mine-new-booking">+ 新建预约</button>
                 <button type="button" class="btn btn-pearl btn-sm" id="mine-refresh">刷新</button>
               </div>
             </div>
-            <div class="table-wrap">
+            <div class="table-wrap mine-table-wrap">
               <table>
                 <thead>
                   <tr>
@@ -270,97 +398,7 @@
           </div>
         </section>
 
-        <!-- Tab 3: 性能监控 -->
-        <section id="tab-monitor" class="tab-panel hidden">
-          <div class="monitor-toolbar">
-            <div class="monitor-status">
-              <span class="live-dot" id="monitor-live-dot"></span>
-              <span id="monitor-status-text">每 3 秒自动更新</span>
-            </div>
-            <div class="cal-toolbar">
-              <div class="chip-group" id="monitor-window-bar" role="group" aria-label="时间窗口">
-                <button type="button" class="seg-btn" data-min="3">3 分钟</button>
-                <button type="button" class="seg-btn active" data-min="5">5 分钟</button>
-                <button type="button" class="seg-btn" data-min="15">15 分钟</button>
-              </div>
-              <button type="button" class="btn btn-pearl btn-sm" id="btn-monitor-pause">暂停</button>
-              <button type="button" class="btn btn-pearl btn-sm" id="btn-monitor-refresh">刷新</button>
-            </div>
-          </div>
-
-          <div class="charts-grid" id="charts-grid">
-            <div class="utility-card chart-card" data-chart="cpu">
-              <div class="chart-head">
-                <div>
-                  <div class="chart-title">CPU 使用率</div>
-                  <div class="chart-sub" id="chart-sub-cpu">--</div>
-                </div>
-                <div class="chart-val" id="chart-val-cpu">--</div>
-              </div>
-              <div class="chart-canvas" id="chart-box-cpu"></div>
-            </div>
-
-            <div class="utility-card chart-card" data-chart="gpu">
-              <div class="chart-head">
-                <div>
-                  <div class="chart-title">GPU 使用率</div>
-                  <div class="chart-sub" id="chart-sub-gpu">--</div>
-                </div>
-                <div class="chart-val" id="chart-val-gpu">--</div>
-              </div>
-              <div class="chart-canvas" id="chart-box-gpu"></div>
-            </div>
-
-            <div class="utility-card chart-card" data-chart="temp">
-              <div class="chart-head">
-                <div>
-                  <div class="chart-title">CPU / GPU 温度</div>
-                  <div class="chart-sub" id="chart-sub-temp">--</div>
-                </div>
-                <div class="chart-val" id="chart-val-temp">--</div>
-              </div>
-              <div class="chart-canvas" id="chart-box-temp"></div>
-              <div class="chart-legend" id="chart-leg-temp"></div>
-            </div>
-
-            <div class="utility-card chart-card" data-chart="power">
-              <div class="chart-head">
-                <div>
-                  <div class="chart-title">实时功耗</div>
-                  <div class="chart-sub" id="chart-sub-power">--</div>
-                </div>
-                <div class="chart-val" id="chart-val-power">--</div>
-              </div>
-              <div class="chart-canvas" id="chart-box-power"></div>
-              <div class="chart-legend" id="chart-leg-power"></div>
-            </div>
-
-            <div class="utility-card chart-card" data-chart="mem">
-              <div class="chart-head">
-                <div>
-                  <div class="chart-title">统一内存占用</div>
-                  <div class="chart-sub" id="chart-sub-mem">--</div>
-                </div>
-                <div class="chart-val" id="chart-val-mem">--</div>
-              </div>
-              <div class="chart-canvas" id="chart-box-mem"></div>
-            </div>
-
-            <div class="utility-card chart-card" data-chart="fan">
-              <div class="chart-head">
-                <div>
-                  <div class="chart-title">散热风扇转速</div>
-                  <div class="chart-sub" id="chart-sub-fan">--</div>
-                </div>
-                <div class="chart-val" id="chart-val-fan">--</div>
-              </div>
-              <div class="chart-canvas" id="chart-box-fan"></div>
-            </div>
-          </div>
-          <div class="chart-tooltip hidden" id="chart-tooltip"></div>
-        </section>
-
-        <!-- Tab 4: 管理后台（4 个聚焦子页） -->
+        <!-- Tab 4: 管理后台（钛灰 × 曜石紫 Titanium Mist & Royal Indigo） -->
         <section id="tab-admin" class="tab-panel hidden">
           <div class="subtab-bar">
             <div class="chip-group" id="admin-subtab-bar" role="group" aria-label="管理后台子页">
@@ -375,24 +413,39 @@
           <!-- 子页 1: 在线与资源 -->
           <div id="admin-sub-online" class="admin-subpanel">
             <div class="kpi-row kpi-row-3">
-              <div class="utility-card kpi-card">
-                <div class="card-label">当前在线用户</div>
+              <div class="surface-card kpi-card-compact kpi-tone-indigo">
+                <div class="kpi-top">
+                  <span class="card-label">当前在线用户</span>
+                  <span class="kpi-icon indigo" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3.5"></circle><path d="M2.5 19a6.5 6.5 0 0 1 13 0M16 11.5a3 3 0 1 0 0-6M18 19a5.2 5.2 0 0 0-2-4"></path></svg>
+                  </span>
+                </div>
                 <div class="card-value" id="online-stat-count">--</div>
                 <div class="card-sub" id="online-stat-total">共 -- 个托管账号</div>
               </div>
-              <div class="utility-card kpi-card">
-                <div class="card-label">用户 CPU 合计占用</div>
+              <div class="surface-card kpi-card-compact kpi-tone-blue">
+                <div class="kpi-top">
+                  <span class="card-label">用户 CPU 合计占用</span>
+                  <span class="kpi-icon blue" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="7" width="10" height="10" rx="2"></rect><path d="M10 3v4M14 3v4M10 17v4M14 17v4M3 10h4M3 14h4M17 10h4M17 14h4"></path></svg>
+                  </span>
+                </div>
                 <div class="card-value" id="online-stat-cpu">--</div>
                 <div class="card-sub" id="online-stat-cpu-sub">实时采样（每 3 秒更新）</div>
               </div>
-              <div class="utility-card kpi-card">
-                <div class="card-label">用户内存合计占用</div>
+              <div class="surface-card kpi-card-compact kpi-tone-teal">
+                <div class="kpi-top">
+                  <span class="card-label">用户内存合计占用</span>
+                  <span class="kpi-icon teal" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="6" width="18" height="12" rx="2.5"></rect><path d="M7 10v4M11 10v4M15 10v4"></path></svg>
+                  </span>
+                </div>
                 <div class="card-value" id="online-stat-mem">--</div>
                 <div class="card-sub" id="online-stat-mem-sub">按用户 cgroup 统计</div>
               </div>
             </div>
 
-            <div class="utility-card panel">
+            <div class="surface-card panel admin-panel-fill">
               <div class="panel-head">
                 <h2>实时用户资源</h2>
                 <div class="chip-group" id="online-filter-bar">
@@ -400,7 +453,7 @@
                   <button type="button" class="seg-btn" data-online-filter="all">显示全部</button>
                 </div>
               </div>
-              <div class="table-wrap">
+              <div class="table-wrap admin-table-online">
                 <table>
                   <thead>
                     <tr>
@@ -415,11 +468,11 @@
 
           <!-- 子页 2: 审批与预约 -->
           <div id="admin-sub-approvals" class="admin-subpanel hidden">
-            <div class="utility-card panel">
+            <div class="surface-card panel">
               <div class="panel-head">
                 <h2 id="admin-pending-title">待审批申请</h2>
               </div>
-              <div class="table-wrap">
+              <div class="table-wrap admin-table-approvals">
                 <table>
                   <thead>
                     <tr>
@@ -431,12 +484,12 @@
               </div>
             </div>
 
-            <div class="utility-card panel mt-20">
+            <div class="surface-card panel mt-14 admin-panel-fill">
               <div class="panel-head">
                 <h2>当前与未来有效预约</h2>
                 <span class="fine-print muted">未来 60 天内进行中与待开始</span>
               </div>
-              <div class="table-wrap max-h">
+              <div class="table-wrap admin-table-approvals">
                 <table>
                   <thead>
                     <tr>
@@ -451,11 +504,11 @@
 
           <!-- 子页 3: 账号管理 -->
           <div id="admin-sub-users" class="admin-subpanel hidden">
-            <div class="utility-card panel">
+            <div class="surface-card panel admin-panel-fill">
               <div class="panel-head">
                 <h2>账号管理</h2>
                 <div class="cal-toolbar">
-                  <input type="text" id="user-search" class="search-input" placeholder="搜索用户名或姓名" aria-label="搜索用户" />
+                  <input type="text" id="user-search" class="search-input" placeholder="搜索系统账号或昵称" aria-label="搜索用户" />
                   <select id="user-role-filter" class="select-input" aria-label="按角色筛选">
                     <option value="all">全部账号</option>
                     <option value="admin">管理员</option>
@@ -465,7 +518,7 @@
                   <button type="button" class="btn btn-primary btn-sm" id="btn-open-create-user">+ 新建账号</button>
                 </div>
               </div>
-              <div class="table-wrap">
+              <div class="table-wrap admin-table-users">
                 <table>
                   <thead>
                     <tr>
@@ -480,12 +533,12 @@
 
           <!-- 子页 4: 审计日志（按操作人分类聚合） -->
           <div id="admin-sub-audit" class="admin-subpanel hidden">
-            <div class="utility-card panel">
+            <div class="surface-card panel admin-panel-fill">
               <div class="panel-head">
                 <h2>操作审计日志</h2>
                 <span class="fine-print muted">按操作人分类，按最近操作时间排序，点击查看明细</span>
               </div>
-              <div class="table-wrap">
+              <div class="table-wrap admin-table-audit">
                 <table>
                   <thead>
                     <tr>
@@ -497,7 +550,7 @@
               </div>
             </div>
 
-            <details class="utility-card rules-disclosure notify-disclosure mt-20">
+            <details class="surface-card rules-disclosure notify-disclosure mt-14">
               <summary>钉钉通知配置与发送记录（预留接口）</summary>
               <div class="disclosure-body">
                 <div class="panel-head">
@@ -519,10 +572,150 @@
 
       </div>
     </main>
+  </div>
 
-    <footer class="site-footer">
-      <div class="section-inner">Spark GPU 服务器预约系统 · 预约时段独占 GPU，历史任务可用 <code>sacct</code> 查询</div>
-    </footer>
+  <!-- 当日预约详情与交互拖选预约弹窗 -->
+  <div id="modal-day-detail" class="modal-backdrop hidden">
+    <div class="modal modal-wide day-detail-modal">
+      <div class="modal-head-row day-detail-header">
+        <div class="day-detail-head-meta">
+          <button type="button" class="btn btn-circle-icon day-step-btn" id="day-detail-prev" title="上一天" aria-label="上一天">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"></path></svg>
+          </button>
+          <h3 id="day-detail-title">当日预约详情</h3>
+          <button type="button" class="btn btn-circle-icon day-step-btn" id="day-detail-next" title="下一天" aria-label="下一天">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"></path></svg>
+          </button>
+          <span id="day-detail-badge" class="window-pill"></span>
+        </div>
+        <button type="button" class="btn btn-circle-icon" id="day-detail-close" aria-label="关闭">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"></path></svg>
+        </button>
+      </div>
+
+      <div id="day-detail-list" class="day-detail-list"></div>
+
+      <form id="book-form" class="modal-book-section">
+        <div class="modal-book-head">
+          <div class="modal-book-head-left">
+            <span class="modal-book-title">拖选预约时段</span>
+            <span id="drag-range-readout" class="drag-range-readout">--</span>
+          </div>
+          <div class="modal-quick-row">
+            <div class="quick-inline" id="start-quick-btns">
+              <button type="button" class="btn chip hidden" id="btn-start-now" data-start-mode="now">现在</button>
+              <button type="button" class="btn chip hidden" id="btn-start-after-active" data-start-mode="after_active">接档</button>
+            </div>
+            <div class="quick-inline" id="dur-quick-btns">
+              <button type="button" class="btn chip" data-dur="2">2h</button>
+              <button type="button" class="btn chip" data-dur="4">4h</button>
+              <button type="button" class="btn chip" data-dur="8">8h</button>
+              <button type="button" class="btn chip" data-dur="12">12h</button>
+              <button type="button" class="btn chip" data-dur="24">24h</button>
+              <button type="button" class="btn chip" data-dur="48">48h</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="drag-timeline-shell">
+          <div id="day-detail-timeline" class="drag-timeline-track" aria-label="拖动选择预约起止时间"></div>
+          <div class="timeline-axis"><span>00:00</span><span>04:00</span><span>08:00</span><span>12:00</span><span>16:00</span><span>20:00</span><span>24:00</span></div>
+        </div>
+
+        <div id="day-detail-free-gaps" class="day-detail-free-gaps"></div>
+
+        <div class="modal-book-inputs">
+          <div class="modal-input-col">
+            <label for="book-start-trigger">开始时间（24 小时制）</label>
+            <input id="book-start" type="hidden" />
+            <button type="button" id="book-start-trigger" class="dt-trigger-btn" data-dt-target="book-start" aria-haspopup="dialog" aria-expanded="false">
+              <span id="book-start-display" class="dt-trigger-text">--</span>
+              <svg class="dt-trigger-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="4" width="18" height="17" rx="2.5"></rect>
+                <path d="M8 2v4M16 2v4M3 9.5h18"></path>
+              </svg>
+            </button>
+          </div>
+          <div class="modal-input-col">
+            <label for="book-end-trigger">结束时间（24 小时制）</label>
+            <input id="book-end" type="hidden" />
+            <button type="button" id="book-end-trigger" class="dt-trigger-btn" data-dt-target="book-end" aria-haspopup="dialog" aria-expanded="false">
+              <span id="book-end-display" class="dt-trigger-text">--</span>
+              <svg class="dt-trigger-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="4" width="18" height="17" rx="2.5"></rect>
+                <path d="M8 2v4M16 2v4M3 9.5h18"></path>
+              </svg>
+            </button>
+          </div>
+          <div class="modal-input-col modal-input-purpose">
+            <label for="book-purpose">用途备注</label>
+            <input id="book-purpose" type="text" maxlength="300" placeholder="可选，超免审上限时请写明原因" />
+          </div>
+        </div>
+
+        <div id="book-duration-preview" class="preview-box hidden"></div>
+        <div id="book-msg" class="msg-box hidden"></div>
+
+        <div class="modal-actions modal-book-footer">
+          <span class="fine-print muted modal-drag-hint">拖动选区两端手柄或滑动整体区间（15 分钟对齐）</span>
+          <div class="modal-footer-btns">
+            <button type="button" class="btn btn-pearl" id="day-detail-cancel-btn">取消</button>
+            <button type="submit" class="btn btn-primary" id="btn-book-submit">提交预约</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 24 小时制自定义日期时间选择弹窗 -->
+  <div id="dt-picker-popover" class="dt-picker-popover hidden" role="dialog" aria-modal="false" aria-label="选择日期与时间（24 小时制）">
+    <div class="dtp-head">
+      <div class="dtp-head-title">
+        <span id="dtp-title">选择时间</span>
+        <span class="dtp-24h-pill">24H</span>
+      </div>
+      <span id="dtp-preview" class="dtp-preview">--</span>
+    </div>
+    <div class="dtp-body">
+      <div class="dtp-cal-pane">
+        <div class="dtp-month-row">
+          <button type="button" class="btn btn-circle-icon dtp-nav-btn" id="dtp-prev-month" aria-label="上个月">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"></path></svg>
+          </button>
+          <span id="dtp-month-label" class="dtp-month-label">--</span>
+          <button type="button" class="btn btn-circle-icon dtp-nav-btn" id="dtp-next-month" aria-label="下个月">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"></path></svg>
+          </button>
+        </div>
+        <div class="dtp-weekdays" aria-hidden="true">
+          <span>日</span><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span>
+        </div>
+        <div id="dtp-days" class="dtp-days"></div>
+      </div>
+      <div class="dtp-time-pane">
+        <div class="dtp-min-shortcuts" id="dtp-min-shortcuts" aria-label="快捷分钟">
+          <button type="button" class="dtp-min-chip" data-min="0">:00</button>
+          <button type="button" class="dtp-min-chip" data-min="15">:15</button>
+          <button type="button" class="dtp-min-chip" data-min="30">:30</button>
+          <button type="button" class="dtp-min-chip" data-min="45">:45</button>
+        </div>
+        <div class="dtp-col-heads" aria-hidden="true">
+          <span>时</span>
+          <span>分</span>
+        </div>
+        <div class="dtp-time-cols">
+          <div id="dtp-hours" class="dtp-scroll-col" role="listbox" aria-label="小时（00-23）"></div>
+          <div id="dtp-minutes" class="dtp-scroll-col" role="listbox" aria-label="分钟（00-59）"></div>
+        </div>
+      </div>
+    </div>
+    <div class="dtp-footer">
+      <button type="button" class="btn ghost xs hidden" id="dtp-now-btn">设为现在</button>
+      <div class="dtp-footer-actions">
+        <button type="button" class="btn btn-pearl btn-sm" id="dt-picker-cancel">取消</button>
+        <button type="button" class="btn btn-primary btn-sm" id="dt-picker-confirm">确定</button>
+      </div>
+    </div>
   </div>
 
   <!-- 审计明细弹窗 -->
@@ -546,7 +739,7 @@
   </div>
 
   <!-- 第一次确认弹窗（超出免审批上限） -->
-  <div id="modal-confirm1" class="modal-backdrop hidden">
+  <div id="modal-confirm1" class="modal-backdrop modal-backdrop-top hidden">
     <div class="modal">
       <h3 id="confirm1-title">超出免审批预约上限（第 1/2 次确认）</h3>
       <div id="confirm1-body" class="modal-body"></div>
@@ -558,7 +751,7 @@
   </div>
 
   <!-- 第二次确认弹窗（提交管理员审批） -->
-  <div id="modal-confirm2" class="modal-backdrop hidden">
+  <div id="modal-confirm2" class="modal-backdrop modal-backdrop-top hidden">
     <div class="modal">
       <h3>确认提交审批（第 2/2 次确认）</h3>
       <div id="confirm2-body" class="modal-body"></div>
@@ -575,18 +768,18 @@
       <h3>新建普通用户账号</h3>
       <p class="caption muted" id="create-user-desc">自动创建独立个人目录，默认未预约限制与 300 GB 磁盘空间。</p>
       <form id="create-user-form">
-        <label for="nu-username">用户名（小写字母开头，可含字母/数字/_/-）</label>
-        <input id="nu-username" type="text" required placeholder="例如：alice" />
+        <label for="nu-username">系统账号名（Linux / SSH / 登录用）</label>
+        <input id="nu-username" type="text" required placeholder="小写字母开头，例如：alice" />
+        <label for="nu-display">预约系统显示昵称（留空则同系统账号名）</label>
+        <input id="nu-display" type="text" maxlength="64" placeholder="例如：张三（别人将在预约日历看到此昵称）" />
         <label for="nu-password">初始密码（至少 6 位）</label>
         <input id="nu-password" type="password" required minlength="6" />
-        <label for="nu-display">姓名备注（可选）</label>
-        <input id="nu-display" type="text" placeholder="例如：张三" />
         <label for="nu-quota">个人磁盘空间上限（GB）</label>
         <input id="nu-quota" type="number" value="300" min="1" max="3500" required />
         <label for="nu-mobile">钉钉手机号（预留，可选）</label>
         <input id="nu-mobile" type="text" placeholder="用于后期消息提醒时 @ 本人" />
         <label class="checkbox-row">
-          <input id="nu-force-pw" type="checkbox" /> 要求首次 SSH 登录修改密码
+          <input id="nu-force-pw" type="checkbox" /> 要求首次登录修改密码（支持网页端或 SSH 直接改密）
         </label>
         <div id="nu-error" class="error-msg hidden"></div>
         <div class="modal-actions">
@@ -597,7 +790,47 @@
     </div>
   </div>
 
+  <!-- 修改预约系统显示昵称弹窗 -->
+  <div id="modal-edit-display-name" class="modal-backdrop hidden">
+    <div class="modal">
+      <h3>修改预约系统显示昵称</h3>
+      <p class="caption muted">系统账号名：<code id="edn-username-label"></code>（仅改变预约系统内显示名称，不影响 Linux / SSH / JupyterHub 登录账号）</p>
+      <form id="edit-display-name-form">
+        <input type="hidden" id="edn-username" />
+        <label for="edn-display">预约系统显示昵称（留空则恢复为系统账号名）</label>
+        <input id="edn-display" type="text" maxlength="64" placeholder="例如：张三、李同学" />
+        <div id="edn-error" class="error-msg hidden"></div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-pearl" id="edn-reset">恢复默认</button>
+          <button type="button" class="btn btn-secondary-pill" id="edn-cancel">取消</button>
+          <button type="submit" class="btn btn-primary" id="edn-submit">保存昵称</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 修改本人密码弹窗 -->
+  <div id="modal-self-password" class="modal-backdrop hidden">
+    <div class="modal">
+      <h3>修改登录密码</h3>
+      <p class="caption muted" id="spw-notice">修改后将同步更新预约系统、SSH 与 JupyterHub 登录密码。</p>
+      <form id="self-password-form">
+        <label for="spw-old">当前密码</label>
+        <input id="spw-old" type="password" required autocomplete="current-password" />
+        <label for="spw-new">新密码（至少 6 位）</label>
+        <input id="spw-new" type="password" required minlength="6" autocomplete="new-password" />
+        <label for="spw-confirm">确认新密码</label>
+        <input id="spw-confirm" type="password" required minlength="6" autocomplete="new-password" />
+        <div id="spw-error" class="error-msg hidden"></div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-secondary-pill" id="spw-cancel">取消</button>
+          <button type="submit" class="btn btn-primary" id="spw-submit">保存新密码</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
-  <script src="/static/app.js?v=20261229f"></script>
+  <script src="/static/app.js?v=20261229m"></script>
 </body>
 </html>

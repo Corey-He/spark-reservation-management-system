@@ -234,6 +234,41 @@ class TestConfigAndStaticRegression(IsolatedEnvMixin, unittest.TestCase):
                     hits.append(f"{path.relative_to(REPO_ROOT)}: {term}")
         self.assertEqual(hits, [], f"Found confusing legacy terms: {hits}")
 
+    def test_load_session_key_uses_ephemeral_random_fallback(self):
+        self.key_path.unlink()
+        with mock.patch.dict(os.environ, {"SPARK_BOOKING_SECRET": ""}, clear=False):
+            cfg_mod._KEY_CACHE = None
+            cfg_mod._EPHEMERAL_FALLBACK_KEY = None
+            k1 = cfg_mod.load_session_key()
+            k2 = cfg_mod.load_session_key()
+        self.assertNotEqual(k1, b"fallback-dev-secret-change-me")
+        self.assertGreaterEqual(len(k1), 32)
+        self.assertEqual(k1, k2)
+
+    def test_security_hardening_static_regressions(self):
+        install_sh = (REPO_ROOT / "deploy" / "install.sh").read_text(encoding="utf-8")
+        self.assertIn('readlink -f "${REPO_ROOT}"', install_sh)
+        self.assertIn('mktemp -d', install_sh)
+        self.assertNotIn("/tmp/Miniforge3.sh", install_sh)
+
+        cp_sh = (REPO_ROOT / "deploy" / "checkpoint.sh").read_text(encoding="utf-8")
+        self.assertIn('>&2', cp_sh)
+        self.assertIn("src.backup(dst)", cp_sh)
+
+        rb_sh = (REPO_ROOT / "deploy" / "rollback.sh").read_text(encoding="utf-8")
+        self.assertIn("chmod 0600 /var/lib/spark-booking/booking.db", rb_sh)
+
+        lua_txt = (REPO_ROOT / "config" / "slurm" / "job_submit.lua").read_text(encoding="utf-8")
+        self.assertIn("tl == 0 or tl == slurm.INFINITE or tl > rem_min", lua_txt)
+
+        jh_cfg = (REPO_ROOT / "config" / "jupyterhub" / "jupyterhub_config.py").read_text(encoding="utf-8")
+        self.assertNotIn("c.Authenticator.admin_users = _init_admins", jh_cfg)
+        self.assertIn('UMask": "0077"', jh_cfg)
+        self.assertIn("?mode=ro", jh_cfg)
+
+        css_txt = (REPO_ROOT / "static" / "style.css").read_text(encoding="utf-8")
+        self.assertIn("--ws-ink-3:", css_txt)
+
 
 class TestDatabase(IsolatedEnvMixin, unittest.TestCase):
     def setUp(self):
@@ -446,6 +481,103 @@ class TestSysops(IsolatedEnvMixin, unittest.TestCase):
             found = sysops_mod._find_user_gpu_pids(1001)
         self.assertEqual(found, {1234})
 
+    def test_password_validation_blocks_chpasswd_injection(self):
+        for bad_pw in ("abc\nroot:pwned", "abc\rroot:pwned", "abc\x00def", "12345", "a" * 129):
+            ok_set, _ = sysops_mod.set_user_password("alice", bad_pw)
+            self.assertFalse(ok_set)
+            ok_create, _, uid = sysops_mod.create_linux_user("newuser1", bad_pw)
+            self.assertFalse(ok_create)
+            self.assertIsNone(uid)
+
+    def test_get_host_sensors_dedupes_power_and_ignores_zero_fan(self):
+        fake_hwmon = self.tmp / "hwmon"
+        h0 = fake_hwmon / "hwmon0"
+        h0.mkdir(parents=True)
+        (h0 / "name").write_text("coretemp\n", encoding="utf-8")
+        (h0 / "power1_input").write_text("25000000\n", encoding="utf-8")
+        (h0 / "power1_average").write_text("24000000\n", encoding="utf-8")
+        (h0 / "power2_average").write_text("5000000\n", encoding="utf-8")
+        (h0 / "fan1_input").write_text("0\n", encoding="utf-8")
+        (h0 / "fan2_input").write_text("2400\n", encoding="utf-8")
+        (h0 / "fan3_input").write_text("2600\n", encoding="utf-8")
+
+        orig_path = sysops_mod.Path
+
+        def fake_path(p):
+            if p == "/sys/class/hwmon":
+                return fake_hwmon
+            if p == "/sys/class/thermal":
+                return self.tmp / "no_thermal"
+            return orig_path(p)
+
+        with mock.patch.object(sysops_mod, "Path", side_effect=fake_path):
+            sensors = sysops_mod.get_host_sensors()
+        self.assertEqual(sensors["cpu_power_w"], 30.0)
+        self.assertEqual(sensors["fan_rpm"], 2500)
+
+    def test_pam_expired_password_allowed_and_locked_or_wrong_rejected(self):
+        import types
+
+        class _FakePam:
+            def __init__(self, ok, code, reason=""):
+                self._ok = ok
+                self.code = code
+                self.reason = reason
+
+            def authenticate(self, username, password, service="login", resetcreds=False):
+                return self._ok
+
+        fake_mod = types.SimpleNamespace(pam=lambda: _FakePam(False, 12, "Authentication token is no longer valid"))
+        with mock.patch.dict("sys.modules", {"pam": fake_mod}), \
+             mock.patch.object(sysops_mod, "_read_shadow_fields", return_value=("$6$hash", "0")):
+            self.assertEqual(
+                sysops_mod.pam_authenticate_detailed("alice", "initpass"),
+                (True, True, "password_change_required"),
+            )
+            self.assertTrue(sysops_mod.pam_authenticate_user("alice", "initpass"))
+
+        # Locked account even with code=12 must be rejected
+        with mock.patch.dict("sys.modules", {"pam": fake_mod}), \
+             mock.patch.object(sysops_mod, "_read_shadow_fields", return_value=("!$6$hash", "0")):
+            self.assertEqual(
+                sysops_mod.pam_authenticate_detailed("alice", "initpass"),
+                (False, False, "account_locked"),
+            )
+            self.assertFalse(sysops_mod.pam_authenticate_user("alice", "initpass"))
+
+        # Wrong password (code=7) must be rejected
+        wrong_mod = types.SimpleNamespace(pam=lambda: _FakePam(False, 7, "Authentication failure"))
+        with mock.patch.dict("sys.modules", {"pam": wrong_mod}), \
+             mock.patch.object(sysops_mod, "_read_shadow_fields", return_value=("$6$hash", "0")):
+            ok, must_chg, _ = sysops_mod.pam_authenticate_detailed("alice", "wrong")
+            self.assertEqual((ok, must_chg), (False, False))
+
+    def test_create_linux_user_skips_conda_when_deferred_and_secures_home(self):
+        fake_home = self.tmp / "homes" / "newstu"
+        self.fake_users.append(_make_pw("newstu", 1020, home=str(fake_home)))
+        calls = []
+
+        def fake_user_exists(name):
+            return False
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch.object(sysops_mod, "user_exists", side_effect=fake_user_exists), \
+             mock.patch.object(sysops_mod, "_run", side_effect=fake_run), \
+             mock.patch.object(sysops_mod, "set_disk_quota", return_value=(True, "ok")), \
+             mock.patch.object(sysops_mod, "ensure_slurm_account_user", return_value=(True, "ok")), \
+             mock.patch.object(sysops_mod, "provision_user_conda", side_effect=AssertionError("must not run conda when deferred")), \
+             mock.patch.object(sysops_mod.os, "chown") as mock_chown, \
+             mock.patch.object(sysops_mod.os, "chmod") as mock_chmod:
+            ok, msg, uid = sysops_mod.create_linux_user("newstu", "initpass1", provision_conda=False)
+        self.assertTrue(ok, msg)
+        self.assertEqual(uid, 1020)
+        self.assertTrue(fake_home.is_dir())
+        self.assertTrue(any(c.args[0] == fake_home and c.args[1:] == (1020, 1020) for c in mock_chown.call_args_list))
+        self.assertTrue(any(c.args == (fake_home, 0o700) for c in mock_chmod.call_args_list))
+
 
 class TestDingTalkNotifier(IsolatedEnvMixin, unittest.TestCase):
     def setUp(self):
@@ -495,6 +627,17 @@ class TestDingTalkNotifier(IsolatedEnvMixin, unittest.TestCase):
         self.assertIn("not json", resp)
         self.assertIn("@13800001111", captured_payload["markdown"]["text"])
         self.assertEqual(captured_payload["at"]["atMobiles"], ["13800001111"])
+
+    def test_rejects_non_http_webhook_scheme(self):
+        cfg = json.loads(json.dumps(self.base_cfg))
+        cfg["notifications"]["enabled"] = True
+        cfg["notifications"]["dingtalk"]["enabled"] = True
+        cfg["notifications"]["dingtalk"]["webhook_url"] = "file:///etc/passwd"
+        svc = NotificationService(cfg)
+        with mock.patch("urllib.request.urlopen", side_effect=AssertionError("must not open file URL")):
+            sent, resp = svc.notify("evt", "Title", "Body")
+        self.assertFalse(sent)
+        self.assertEqual(resp, "invalid_webhook_scheme")
 
 
 class TestEnforcerDaemon(IsolatedEnvMixin, unittest.TestCase):
@@ -651,6 +794,55 @@ class TestEnforcerDaemon(IsolatedEnvMixin, unittest.TestCase):
         self.assertEqual(alice_live["cpu_cores"], 2.0)
         self.assertEqual(alice_live["gpu_procs"], 1)
 
+        with db_mod.db_session(immediate=True) as conn:
+            conn.execute("UPDATE users_meta SET display_name='Alice Lab' WHERE username='alice'")
+            conn.execute(
+                """
+                INSERT INTO reservations
+                (username, start_ts, end_ts, purpose, status, requires_over48h, approved_by, created_at, updated_at)
+                VALUES ('alice', ?, ?, 'train', 'active', 0, 'auto', ?, ?)
+                """,
+                (base - 60, base + 3600, base - 60, base - 60),
+            )
+            act_res = db_mod.get_active_reservation(conn, now=base)
+        self.assertEqual(act_res["display_name"], "Alice Lab")
+        self.daemon._write_status_json(act_res, None, gpu_sample, base)
+        status_data = json.loads((self.run_dir / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual(status_data["active_username"], "alice")
+        self.assertEqual(status_data["active_display_name"], "Alice Lab")
+
+    def test_signal_handler_reclaim_missing_user_and_boot_reset(self):
+        with mock.patch.object(self.daemon, "_reload_config_if_changed", side_effect=AssertionError("signal handler must not reload")):
+            self.daemon._handle_sync(10, None)
+        self.assertTrue(self.daemon._force_reload_config)
+        self.assertTrue(self.daemon.wake_event.is_set())
+        self.daemon._force_reload_config = False
+        self.daemon.wake_event.clear()
+
+        with mock.patch("enforcer.daemon.cancel_slurm_user_jobs", return_value={"cancelled": ["1:RUNNING"], "remaining": 0}) as m_sc, \
+             mock.patch("enforcer.daemon.apply_gpu_acls", return_value=(True, "ok")) as m_acl:
+            self.daemon._reclaim_user("ghost_user", "deleted", next_active_username="alice")
+        self.assertEqual(m_sc.call_count, 1)
+        self.assertEqual(m_acl.call_args[0][0], "alice")
+
+        base = int(time.time())
+        with db_mod.db_session(immediate=True) as conn:
+            conn.execute(
+                "INSERT INTO unbooked_sessions (username, first_seen_ts, warned_5h30m, last_seen_ts) VALUES ('bob', ?, 1, ?)",
+                (base - 30000, base - 20000),
+            )
+        self.daemon.last_poll_ts = base - 30
+        with mock.patch("enforcer.daemon.get_system_boot_time", return_value=base - 1000):
+            _, _, mock_evict, _ = self._run_tick(
+                base,
+                {"available": True, "util_percent": 0, "compute_apps": []},
+                sessions={"bob": [{"user": "bob", "state": "active"}]},
+            )
+        self.assertEqual(mock_evict.call_count, 0)
+        with db_mod.db_session() as conn:
+            srow = conn.execute("SELECT first_seen_ts, warned_5h30m FROM unbooked_sessions WHERE username='bob'").fetchone()
+        self.assertEqual((srow["first_seen_ts"], srow["warned_5h30m"]), (base, 0))
+
 
 @unittest.skipUnless(HAS_WEB, "fastapi/uvicorn not installed in this Python environment")
 class TestWebAPI(IsolatedEnvMixin, unittest.TestCase):
@@ -689,7 +881,11 @@ class TestWebAPI(IsolatedEnvMixin, unittest.TestCase):
         conn.request(method, path, body=data, headers=headers)
         resp = conn.getresponse()
         raw = resp.read().decode("utf-8")
-        set_cookie = resp.getheader("Set-Cookie")
+        set_cookies = resp.headers.get_all("Set-Cookie") or []
+        set_cookie = next(
+            (sc for sc in set_cookies if "Max-Age=0" not in sc and '=""' not in sc),
+            set_cookies[0] if set_cookies else None,
+        )
         conn.close()
         try:
             parsed = json.loads(raw)
@@ -723,11 +919,15 @@ class TestWebAPI(IsolatedEnvMixin, unittest.TestCase):
         self.assertIn("当前预约人员", raw_html)
         self.assertIn("个人磁盘空间", raw_html)
         self.assertIn("性能监控", raw_html)
+        self.assertIn("dt-picker-popover", raw_html)
+        self.assertIn("dt-picker-confirm", raw_html)
+        self.assertIn("modal-edit-display-name", raw_html)
+        self.assertNotIn('type="datetime-local"', raw_html)
 
         st2, info, _ = self._req("GET", "/api/public-info")
         self.assertEqual(st2, 200)
         self.assertEqual(info["policy"]["max_booking_hours_normal"], 48)
-        self.assertEqual(info["policy"]["max_advance_days"], 7)
+        self.assertEqual(info["policy"]["max_advance_days"], 14)
         self.assertEqual(info["policy"]["unbooked_login_max_minutes"], 360)
         self.assertEqual(info["quotas"]["booked"]["cpu_quota"], "1600%")
         self.assertEqual(info["quotas"]["booked"]["memory_max"], "100G")
@@ -917,29 +1117,244 @@ class TestWebAPI(IsolatedEnvMixin, unittest.TestCase):
         self.assertTrue(all(it["actor"] == "alice" for it in det["items"]))
         self.assertEqual(len(det["items"]), 3)
 
-    def test_reservation_window_forbids_past_and_beyond_7_days(self):
+    def test_reservation_window_forbids_past_and_beyond_14_days(self):
         alice_cookie = self._login("alice")
         now = int(time.time())
         with mock.patch.object(self.app_main, "trigger_enforcer_sync", return_value=True):
-            # Past start time rejected
-            st, d, _ = self._req("POST", "/api/reservations", {"start_ts": now - 120, "end_ts": now + 3600}, alice_cookie)
+            # Past start time (>2 min ago) rejected
+            st, d, _ = self._req("POST", "/api/reservations", {"start_ts": now - 180, "end_ts": now + 3600}, alice_cookie)
             self.assertEqual(st, 400)
             self.assertIn("当前系统时间之前", d["detail"])
 
-            # End beyond 7 days rejected
-            st, d, _ = self._req("POST", "/api/reservations", {"start_ts": now + 6 * 86400, "end_ts": now + 7 * 86400 + 3600}, alice_cookie)
-            self.assertEqual(st, 400)
-            self.assertIn("7 天", d["detail"])
+            # Within silent 2-min grace (90s ago, no conflict) accepted as active
+            st, d, _ = self._req("POST", "/api/reservations", {"start_ts": now - 90, "end_ts": now + 3600}, alice_cookie)
+            self.assertEqual(st, 200)
+            self.assertEqual(d["reservation"]["status"], "active")
 
-            # Start beyond 7 days rejected
-            st, d, _ = self._req("POST", "/api/reservations", {"start_ts": now + 7 * 86400 + 60, "end_ts": now + 7 * 86400 + 7200}, alice_cookie)
+            # End beyond 14 days rejected
+            st, d, _ = self._req("POST", "/api/reservations", {"start_ts": now + 13 * 86400, "end_ts": now + 14 * 86400 + 3600}, alice_cookie)
             self.assertEqual(st, 400)
-            self.assertIn("7 天", d["detail"])
+            self.assertIn("14 天", d["detail"])
 
-            # Within 7 days accepted
-            st, d, _ = self._req("POST", "/api/reservations", {"start_ts": now + 7 * 86400 - 3600, "end_ts": now + 7 * 86400 - 300}, alice_cookie)
+            # Start beyond 14 days rejected
+            st, d, _ = self._req("POST", "/api/reservations", {"start_ts": now + 14 * 86400 + 60, "end_ts": now + 14 * 86400 + 7200}, alice_cookie)
+            self.assertEqual(st, 400)
+            self.assertIn("14 天", d["detail"])
+
+            # Within 14 days accepted
+            st, d, _ = self._req("POST", "/api/reservations", {"start_ts": now + 14 * 86400 - 3600, "end_ts": now + 14 * 86400 - 300}, alice_cookie)
             self.assertEqual(st, 200)
             self.assertEqual(d["reservation"]["status"], "approved")
+
+            # Reservation list includes display_name field
+            st, lst, _ = self._req("GET", f"/api/reservations?start_ts={now - 3600}&end_ts={now + 15 * 86400}", cookie=alice_cookie)
+            self.assertEqual(st, 200)
+            self.assertTrue(len(lst["items"]) >= 2)
+            self.assertIn("display_name", lst["items"][0])
+
+    def test_admin_display_name_create_update_and_propagation(self):
+        alice_cookie = self._login("alice")
+        bob_cookie = self._login("bob")
+        admin_cookie = self._login("admin1")
+
+        # Non-admin denied; root blocked
+        st, _, _ = self._req("POST", "/api/admin/users/alice/display-name", {"display_name": "Nope"}, alice_cookie)
+        self.assertEqual(st, 403)
+        st, _, _ = self._req("POST", "/api/admin/users/root/display-name", {"display_name": "Nope"}, admin_cookie)
+        self.assertEqual(st, 404)
+
+        # Create user with distinct display nickname
+        with mock.patch.object(self.app_main, "create_linux_user", return_value=(True, "ok", 1010)), \
+             mock.patch.object(self.app_main, "apply_slice_limits", return_value=(True, "ok")), \
+             mock.patch.object(self.app_main, "trigger_enforcer_sync", return_value=True):
+            st, cu, _ = self._req(
+                "POST",
+                "/api/admin/users",
+                {"username": "charlie", "password": "password123", "display_name": "实验室张三", "disk_quota_gb": 300},
+                admin_cookie,
+            )
+        self.assertEqual(st, 200)
+        self.assertEqual(cu["username"], "charlie")
+        self.assertEqual(cu["display_name"], "实验室张三")
+
+        # Too long (>64 chars) rejected
+        st, _, _ = self._req("POST", "/api/admin/users/alice/display-name", {"display_name": "A" * 65}, admin_cookie)
+        self.assertEqual(st, 400)
+
+        # Update existing user's display nickname
+        with mock.patch.object(self.app_main, "trigger_enforcer_sync", return_value=True):
+            st, upd, _ = self._req("POST", "/api/admin/users/alice/display-name", {"display_name": "  AAAAAA  "}, admin_cookie)
+        self.assertEqual(st, 200)
+        self.assertEqual(upd["display_name"], "AAAAAA")
+
+        with db_mod.db_session() as conn:
+            u = db_mod.get_user_meta(conn, "alice")
+            self.assertEqual(u["display_name"], "AAAAAA")
+            audit = conn.execute(
+                "SELECT action, target, detail FROM audit_logs WHERE action='user_display_name_update' AND target='alice' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            self.assertIsNotNone(audit)
+            self.assertIn("AAAAAA", audit["detail"])
+
+        now = int(time.time())
+        with mock.patch.object(self.app_main, "trigger_enforcer_sync", return_value=True), \
+             mock.patch.object(self.app_main, "get_gpu_status", return_value={"available": True, "name": "GB10", "util_percent": 0, "compute_apps": []}), \
+             mock.patch.object(self.app_main, "get_all_disk_quotas", return_value={}), \
+             mock.patch.object(self.app_main, "get_slurm_queue", return_value=[]):
+            st, _, _ = self._req("POST", "/api/reservations", {"start_ts": now, "end_ts": now + 7200, "purpose": "nick-test"}, alice_cookie)
+            self.assertEqual(st, 200)
+
+            # Overview reflects active_reservation.display_name & me.display_name
+            st, ov, _ = self._req("GET", "/api/overview", cookie=alice_cookie)
+            self.assertEqual(st, 200)
+            self.assertEqual(ov["me"]["display_name"], "AAAAAA")
+            self.assertEqual(ov["active_reservation"]["display_name"], "AAAAAA")
+
+            # Reservations list returns display_name
+            st, lst, _ = self._req("GET", f"/api/reservations?start_ts={now - 3600}&end_ts={now + 86400}", cookie=bob_cookie)
+            self.assertEqual(st, 200)
+            self.assertEqual(lst["items"][0]["display_name"], "AAAAAA")
+
+            # Conflict detail uses display nickname
+            st, cf, _ = self._req("POST", "/api/reservations", {"start_ts": now + 600, "end_ts": now + 3600}, bob_cookie)
+            self.assertEqual(st, 409)
+            self.assertIn("AAAAAA", cf["detail"])
+
+            # Over-48h pending list includes display_name
+            st, _, _ = self._req(
+                "POST",
+                "/api/reservations",
+                {"start_ts": now + 10000, "end_ts": now + 10000 + 50 * 3600, "confirm_step1": True, "confirm_step2": True},
+                alice_cookie,
+            )
+            self.assertEqual(st, 200)
+            st, pend, _ = self._req("GET", "/api/admin/pending", cookie=admin_cookie)
+            self.assertEqual(st, 200)
+            alice_pend = next(p for p in pend["items"] if p["username"] == "alice")
+            self.assertEqual(alice_pend["display_name"], "AAAAAA")
+
+        # Empty string resets display_name back to username
+        with mock.patch.object(self.app_main, "trigger_enforcer_sync", return_value=True):
+            st, rst, _ = self._req("POST", "/api/admin/users/alice/display-name", {"display_name": "   "}, admin_cookie)
+        self.assertEqual(st, 200)
+        self.assertEqual(rst["display_name"], "alice")
+
+    def test_csrf_security_headers_cookie_path_and_token_revocation(self):
+        # Security headers & Cookie Path=/api
+        with mock.patch.object(self.app_main, "pam_authenticate_user", return_value=True):
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+            conn.request("POST", "/api/login", body=json.dumps({"username": "alice", "password": "pw"}), headers={"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            resp.read()
+            headers = {k.lower(): v for k, v in resp.getheaders()}
+            conn.close()
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(headers.get("x-content-type-options"), "nosniff")
+        self.assertEqual(headers.get("x-frame-options"), "DENY")
+        self.assertEqual(headers.get("referrer-policy"), "same-origin")
+        sc = headers.get("set-cookie", "")
+        self.assertIn("Path=/api", sc)
+        alice_cookie = sc.split(";", 1)[0]
+
+        # Cross-port Origin, null Origin, same-site Sec-Fetch-Site, and text/plain form body rejected
+        bad_cases = [
+            ({"Origin": f"http://127.0.0.1:8000", "Content-Type": "application/json"}, 403),
+            ({"Origin": "null", "Content-Type": "application/json"}, 403),
+            ({"Sec-Fetch-Site": "same-site", "Content-Type": "application/json"}, 403),
+            ({"Content-Type": "text/plain"}, 415),
+        ]
+        for extra_headers, expected_status in bad_cases:
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+            h = {"Cookie": alice_cookie, **extra_headers}
+            conn.request("POST", "/api/logout", body="{}", headers=h)
+            resp = conn.getresponse()
+            resp.read()
+            conn.close()
+            self.assertEqual(resp.status, expected_status, f"failed for {extra_headers}")
+
+        # Password reset revokes existing session token via token_version
+        admin_cookie = self._login("admin1")
+        with mock.patch.object(self.app_main, "set_user_password", return_value=(True, "ok")):
+            st, _, _ = self._req("POST", "/api/admin/users/alice/password", {"password": "newpassword1"}, admin_cookie)
+        self.assertEqual(st, 200)
+        st, _, _ = self._req("GET", "/api/me", cookie=alice_cookie)
+        self.assertEqual(st, 401)
+
+        # Loopback failures for one account do not block another valid account after 25 fails
+        limiter = self.app_main._LoginRateLimiter()
+        for _ in range(30):
+            limiter.record_failure("127.0.0.1", "alice")
+        self.assertFalse(limiter.is_allowed("127.0.0.1", "alice"))
+        self.assertTrue(limiter.is_allowed("127.0.0.1", "bob"))
+
+        # Empty admins table does not throw IndexError on role/lock checks
+        with db_mod.db_session(immediate=True) as conn:
+            conn.execute("UPDATE users_meta SET role='user' WHERE username='admin1'")
+            self.assertEqual(db_mod.list_admins(conn), [])
+            remaining = [a for a in db_mod.list_admins(conn) if a["username"] != "admin1"]
+            self.assertEqual(remaining, [])
+
+    def test_new_user_immediate_login_self_password_and_multi_cookie(self):
+        admin_cookie = self._login("admin1")
+
+        # Seed prior rate-limit failures for new user before creation
+        for _ in range(12):
+            self.app_main._login_limiter.record_failure("127.0.0.1", "freshu")
+        self.assertFalse(self.app_main._login_limiter.is_allowed("127.0.0.1", "freshu"))
+
+        # Admin creates user (with deferred conda)
+        with mock.patch.object(self.app_main, "create_linux_user", return_value=(True, "ok", 1030)) as mock_cu, \
+             mock.patch.object(self.app_main, "apply_slice_limits", return_value=(True, "ok")), \
+             mock.patch.object(self.app_main, "trigger_enforcer_sync", return_value=True), \
+             mock.patch.object(self.app_main, "conda_provisioning_available", return_value=False):
+            st, cu, _ = self._req(
+                "POST",
+                "/api/admin/users",
+                {
+                    "username": "freshu",
+                    "password": "InitPassword1",
+                    "display_name": "新生测试",
+                    "disk_quota_gb": 300,
+                    "force_change_pw": True,
+                },
+                admin_cookie,
+            )
+        self.assertEqual(st, 200)
+        self.assertTrue(cu["ready_to_login"])
+        self.assertFalse(mock_cu.call_args.kwargs["provision_conda"])
+        self.assertTrue(self.app_main._login_limiter.is_allowed("127.0.0.1", "freshu"))
+
+        # New user immediately logs in with expired password -> must_change_password=True
+        with mock.patch.object(self.app_main, "pam_authenticate_user", return_value=True), \
+             mock.patch.object(self.app_main, "is_password_expired", return_value=True):
+            st, lg, sc = self._req("POST", "/api/login", {"username": "freshu", "password": "InitPassword1"})
+        self.assertEqual(st, 200)
+        self.assertTrue(lg["user"]["must_change_password"])
+        old_cookie = sc.split(";", 1)[0]
+
+        with mock.patch.object(self.app_main, "is_password_expired", return_value=True):
+            st, me_resp, _ = self._req("GET", "/api/me", cookie=old_cookie)
+        self.assertEqual(st, 200)
+        self.assertTrue(me_resp["user"]["must_change_password"])
+
+        # Self change password rotates token_version and clears expired flag
+        with mock.patch.object(self.app_main, "pam_authenticate_user", return_value=True), \
+             mock.patch.object(self.app_main, "set_user_password", return_value=(True, "ok")):
+            st, cpw, new_sc = self._req(
+                "POST",
+                "/api/me/password",
+                {"old_password": "InitPassword1", "new_password": "NewPassword2"},
+                old_cookie,
+            )
+        self.assertEqual(st, 200)
+        self.assertFalse(cpw["must_change_password"])
+        new_cookie = new_sc.split(";", 1)[0]
+
+        # Old cookie invalidated; new cookie works; duplicate Cookie header picks first valid token
+        st, _, _ = self._req("GET", "/api/me", cookie=old_cookie)
+        self.assertEqual(st, 401)
+        st, _, _ = self._req("GET", "/api/me", cookie=f"{new_cookie}; {old_cookie}")
+        self.assertEqual(st, 200)
 
 
 if __name__ == "__main__":

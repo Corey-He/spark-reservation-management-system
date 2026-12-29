@@ -40,8 +40,8 @@ if not errorlevel 1 goto PORTS_BUSY
 call :check_port 18000
 if not errorlevel 1 goto PORTS_BUSY
 
-set "RETRIES=0"
 :PORTS_OK
+set "RETRIES=0"
 set "DEFAULT_USER="
 if exist "%USER_CACHE%" set /p DEFAULT_USER=<"%USER_CACHE%"
 
@@ -82,7 +82,7 @@ echo   2. 浏览器访问期间请保持本窗口开启；关闭本窗口即断�
 echo   3. 若电脑开了科学上网/代理软件，请将 127.0.0.1 / localhost 加入绕过列表。
 echo.
 
-if not defined SPARK_NO_BROWSER <nul powershell -NoProfile -Command "Start-Process powershell.exe -WindowStyle Hidden -ArgumentList '-NoProfile','-Command','for($i=0;$i -lt 90;$i++){try{$r=Invoke-RestMethod -Uri http://127.0.0.1:!WEB_PORT!/api/health -TimeoutSec 1 -ErrorAction Stop;if($r.ok){Start-Process http://127.0.0.1:!WEB_PORT!;break}}catch{};Start-Sleep -Seconds 1}'" >nul 2>&1
+if not defined SPARK_NO_BROWSER <nul powershell -NoProfile -Command "Start-Process powershell.exe -WindowStyle Hidden -ArgumentList '-NoProfile','-Command','[System.Net.WebRequest]::DefaultWebProxy=[System.Net.GlobalProxySelection]::GetEmptyWebProxy();for($i=0;$i -lt 90;$i++){try{$r=Invoke-RestMethod -Uri http://127.0.0.1:!WEB_PORT!/api/health -TimeoutSec 1 -ErrorAction Stop;if($r.ok){Start-Process http://127.0.0.1:!WEB_PORT!;break}}catch{};Start-Sleep -Seconds 1}'" >nul 2>&1
 
 ssh -p %SSH_PORT% -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=accept-new -L 127.0.0.1:!WEB_PORT!:127.0.0.1:8080 -L 127.0.0.1:!JH_PORT!:127.0.0.1:8000 !SPARK_USER!@%SSH_HOST%
 set "SSH_RC=%ERRORLEVEL%"
@@ -126,7 +126,7 @@ if not defined SPARK_NO_PAUSE pause
 exit /b 1
 
 :check_health
-<nul powershell -NoProfile -Command "try { $r=Invoke-RestMethod -Uri 'http://127.0.0.1:%~1/api/health' -TimeoutSec 1 -ErrorAction Stop; if ($r.ok) { exit 0 } else { exit 1 } } catch { exit 1 }" >nul 2>&1
+<nul powershell -NoProfile -Command "[System.Net.WebRequest]::DefaultWebProxy=[System.Net.GlobalProxySelection]::GetEmptyWebProxy(); try { $r=Invoke-RestMethod -Uri 'http://127.0.0.1:%~1/api/health' -TimeoutSec 1 -ErrorAction Stop; if ($r.ok) { exit 0 } else { exit 1 } } catch { exit 1 }" >nul 2>&1
 exit /b %ERRORLEVEL%
 
 :check_port

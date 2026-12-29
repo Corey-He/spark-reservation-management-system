@@ -11,7 +11,15 @@ if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
 from common.config import get_slurm_default_account, get_status_json_path, load_config
-from common.db import db_session, get_user_meta, init_db, list_admins, log_audit, upsert_user_meta
+from common.db import (
+    bump_user_token_version,
+    db_session,
+    get_user_meta,
+    init_db,
+    list_admins,
+    log_audit,
+    upsert_user_meta,
+)
 from common.sysops import (
     apply_slice_limits,
     create_linux_user,
@@ -31,8 +39,13 @@ def main():
     p_cu = sub.add_parser("create-user", help="创建隔离的普通用户账号（独立 0700 目录 + 磁盘配额）")
     p_cu.add_argument("username")
     p_cu.add_argument("--password", default="")
+    p_cu.add_argument("--display-name", default="", help="预约系统显示昵称（留空则同系统账号名）")
     p_cu.add_argument("--quota-gb", type=int, default=300)
     p_cu.add_argument("--force-change-pw", action="store_true")
+
+    p_sdn = sub.add_parser("set-display-name", help="设置用户在预约系统内显示的昵称（不改变系统账号名）")
+    p_sdn.add_argument("username")
+    p_sdn.add_argument("display_name")
 
     p_sa = sub.add_parser("set-admin", help="设置管理员权限")
     p_sa.add_argument("username")
@@ -78,23 +91,40 @@ def main():
         if not ok or uid is None:
             print(f"失败: {msg}", file=sys.stderr)
             sys.exit(1)
+        disp = " ".join(str(args.display_name or "").split())[:64] or args.username
         with db_session(immediate=True) as conn:
             upsert_user_meta(
                 conn=conn,
                 username=args.username,
                 uid=int(uid),
                 role="user",
-                display_name=args.username,
+                display_name=disp,
                 disk_quota_gb=args.quota_gb,
                 created_by="cli",
                 now=int(time.time()),
             )
-            log_audit(conn, "cli", "user_create", args.username, f"uid={uid} quota={args.quota_gb}G")
+            log_audit(conn, "cli", "user_create", args.username, f"uid={uid} display_name={disp} quota={args.quota_gb}G")
         apply_slice_limits(int(uid), quotas["user_unbooked"])
         trigger_enforcer_sync()
-        print(f"成功创建用户 {args.username} (uid={uid}, 磁盘配额={args.quota_gb}G, /home/{args.username} 0700)")
+        print(f"成功创建用户 {args.username} (昵称={disp}, uid={uid}, 磁盘配额={args.quota_gb}G, /home/{args.username} 0700)")
         if msg and msg != "ok":
             print(f"警告: {msg}", file=sys.stderr)
+    elif args.cmd == "set-display-name":
+        cleaned = " ".join(str(args.display_name or "").split())
+        if len(cleaned) > 64:
+            print("显示昵称不能超过 64 个字符", file=sys.stderr)
+            sys.exit(1)
+        new_disp = cleaned or args.username
+        with db_session(immediate=True) as conn:
+            u = get_user_meta(conn, args.username)
+            if not u:
+                print("用户不存在（仅支持托管账号）", file=sys.stderr)
+                sys.exit(1)
+            old_disp = u.get("display_name") or args.username
+            conn.execute("UPDATE users_meta SET display_name=? WHERE username=?", (new_disp, args.username))
+            log_audit(conn, "cli", "user_display_name_update", args.username, f"{old_disp} -> {new_disp}")
+        trigger_enforcer_sync()
+        print(f"已更新 {args.username} 的预约系统显示昵称为：{new_disp}")
     elif args.cmd == "set-admin":
         with db_session(immediate=True) as conn:
             u = get_user_meta(conn, args.username)
@@ -102,11 +132,13 @@ def main():
                 print("用户不存在", file=sys.stderr)
                 sys.exit(1)
             if u["role"] == "admin" and args.role == "user":
-                admins = list_admins(conn)
-                if len(admins) <= 1 and admins[0]["username"] == args.username:
+                remaining_admins = [a for a in list_admins(conn) if a["username"] != args.username]
+                if not remaining_admins:
                     print("不能移除最后一名管理员", file=sys.stderr)
                     sys.exit(1)
             conn.execute("UPDATE users_meta SET role=? WHERE username=?", (args.role, args.username))
+            if u["role"] == "admin" and args.role == "user":
+                bump_user_token_version(conn, args.username)
             log_audit(conn, "cli", "user_role_change", args.username, f"{u['role']} -> {args.role}")
         ok_sl, msg_sl = ensure_slurm_account_user(
             args.username,

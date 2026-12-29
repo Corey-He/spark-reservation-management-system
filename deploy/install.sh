@@ -16,6 +16,11 @@ RUN_DIR="/run/spark-booking"
 SLURM_ETC="/etc/slurm"
 HOST_SHORT="$(hostname -s)"
 
+if [ "$(readlink -f "${REPO_ROOT}")" = "$(readlink -f "${APP_DIR}")" ]; then
+  echo "错误：禁止在已安装目录 ${APP_DIR} 内直接运行 install.sh，以免覆盖清理程序目录。请在源码仓库目录中执行。" >&2
+  exit 1
+fi
+
 IS_UPGRADE=0
 if [ -d "${APP_DIR}/app" ]; then
   IS_UPGRADE=1
@@ -71,6 +76,11 @@ if [ ! -f /etc/fstab.bak.spark-booking ]; then
 fi
 if ! awk '$2=="/" && $0 !~ /^[[:space:]]*#/ {print $4}' /etc/fstab | grep -qw usrquota; then
   awk '$2=="/" && $0 !~ /^[[:space:]]*#/ {$4=$4",usrquota"} {print}' /etc/fstab > /etc/fstab.spark-booking.tmp
+  if [ ! -s /etc/fstab.spark-booking.tmp ]; then
+    rm -f /etc/fstab.spark-booking.tmp
+    echo "错误：生成的 /etc/fstab 临时文件为空，已中止修改。" >&2
+    exit 1
+  fi
   mv /etc/fstab.spark-booking.tmp /etc/fstab
   chmod 0644 /etc/fstab
   modprobe quota_v2 || true
@@ -158,13 +168,19 @@ if ! mariadb -e "USE slurm_acct_db;" >/dev/null 2>&1; then
   SQLFILE="$(mktemp)"
   chmod 0600 "${SQLFILE}"
   trap 'rm -f "${SQLFILE}"' EXIT
-  cat > "${SQLFILE}" <<SQLEOF
-CREATE DATABASE IF NOT EXISTS slurm_acct_db CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
-CREATE USER IF NOT EXISTS 'slurm'@'localhost' IDENTIFIED BY '${DB_PASS}';
-ALTER USER 'slurm'@'localhost' IDENTIFIED BY '${DB_PASS}';
-GRANT ALL PRIVILEGES ON slurm_acct_db.* TO 'slurm'@'localhost';
-FLUSH PRIVILEGES;
-SQLEOF
+  DB_PASS="${DB_PASS}" python3 - "${SQLFILE}" <<'PYEOF'
+import os, sys
+pw = os.environ["DB_PASS"].replace("\\", "\\\\").replace("'", "\\'")
+sql = (
+    "CREATE DATABASE IF NOT EXISTS slurm_acct_db CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;\n"
+    f"CREATE USER IF NOT EXISTS 'slurm'@'localhost' IDENTIFIED BY '{pw}';\n"
+    f"ALTER USER 'slurm'@'localhost' IDENTIFIED BY '{pw}';\n"
+    "GRANT ALL PRIVILEGES ON slurm_acct_db.* TO 'slurm'@'localhost';\n"
+    "FLUSH PRIVILEGES;\n"
+)
+with open(sys.argv[1], "w", encoding="utf-8") as f:
+    f.write(sql)
+PYEOF
   mariadb < "${SQLFILE}"
   rm -f "${SQLFILE}"
   trap - EXIT
@@ -203,7 +219,14 @@ if copy_if_changed "${REPO_ROOT}/config/slurm/job_submit.lua" "${SLURM_ETC}/job_
   SLURM_CHANGED=1
 fi
 if [ ! -f "${SLURM_ETC}/slurmdbd.conf" ]; then
-  sed "s/CHANGE_ME_STRONG_PASSWORD/${DB_PASS}/g" "${REPO_ROOT}/config/slurm/slurmdbd.conf.example" > "${SLURM_ETC}/slurmdbd.conf"
+  DB_PASS="${DB_PASS}" python3 - "${REPO_ROOT}/config/slurm/slurmdbd.conf.example" "${SLURM_ETC}/slurmdbd.conf" <<'PYEOF'
+import os, sys
+src, dst = sys.argv[1], sys.argv[2]
+text = open(src, "r", encoding="utf-8").read()
+text = text.replace("CHANGE_ME_STRONG_PASSWORD", os.environ["DB_PASS"])
+with open(dst, "w", encoding="utf-8") as f:
+    f.write(text)
+PYEOF
   chown slurm:slurm "${SLURM_ETC}/slurmdbd.conf"
   chmod 0600 "${SLURM_ETC}/slurmdbd.conf"
 fi
@@ -278,9 +301,12 @@ fi
 
 if [ ! -x /opt/conda/bin/conda ]; then
   echo "[可选] 正在安装只读系统级 Miniforge3 至 /opt/conda..."
-  curl -fsSL "https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-aarch64.sh" -o /tmp/Miniforge3.sh
-  bash /tmp/Miniforge3.sh -b -p /opt/conda
-  rm -f /tmp/Miniforge3.sh
+  MINIFORGE_TMP="$(mktemp -d)"
+  trap 'rm -rf "${MINIFORGE_TMP}"' EXIT
+  curl -fsSL "https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-aarch64.sh" -o "${MINIFORGE_TMP}/Miniforge3.sh"
+  bash "${MINIFORGE_TMP}/Miniforge3.sh" -b -p /opt/conda
+  rm -rf "${MINIFORGE_TMP}"
+  trap - EXIT
   cp "${REPO_ROOT}/config/conda/condarc.global" /opt/conda/.condarc
   /opt/conda/bin/mamba create -y -p /opt/conda/envs/sci-public -c conda-forge \
     python=3.12 pip numpy scipy pandas matplotlib seaborn scikit-learn sympy \
@@ -328,8 +354,10 @@ fi
 systemctl restart spark-booking-enforcer.service spark-booking-web.service jupyterhub.service
 
 if command -v ufw >/dev/null 2>&1 && ufw status | grep -qw active; then
+  # Security note: if this host has a public IP, restrict 8080/8000 to lab LAN subnets or use SSH tunnel only.
   ufw allow 8080/tcp || true
   ufw allow 8000/tcp || true
+  echo "[安全提示] 已放行 TCP 8080/8000；若服务器拥有公网 IP，建议改为仅允许内网网段或仅通过 SSH 隧道访问。"
 fi
 
 echo "[8/8] 部署完成（mode=$([ "${IS_UPGRADE}" -eq 1 ] && echo upgrade || echo fresh)），服务状态如下："

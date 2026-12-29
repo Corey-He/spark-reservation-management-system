@@ -32,7 +32,11 @@ open_browser() {
 check_health() {
   local port="$1"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsS --max-time 1 "http://127.0.0.1:${port}/api/health" 2>/dev/null | grep -q '"ok"[[:space:]]*:[[:space:]]*true'
+    curl --noproxy '*' -fsS --max-time 1 "http://127.0.0.1:${port}/api/health" 2>/dev/null | grep -q '"ok"[[:space:]]*:[[:space:]]*true'
+    return $?
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c "import json,sys,urllib.request; op=urllib.request.build_opener(urllib.request.ProxyHandler({})); r=op.open('http://127.0.0.1:${port}/api/health', timeout=1); d=json.loads(r.read().decode()); sys.exit(0 if d.get('ok') else 1)" >/dev/null 2>&1
     return $?
   fi
   return 1
@@ -85,10 +89,18 @@ fi
 
 while true; do
   if [ -n "${DEFAULT_USER}" ]; then
-    read -r -p "请输入你的服务器 Linux 用户名 [直接回车使用 ${DEFAULT_USER}]: " INPUT_USER
+    if ! read -r -p "请输入你的服务器 Linux 用户名 [直接回车使用 ${DEFAULT_USER}]: " INPUT_USER; then
+      echo ""
+      echo "[提示] 输入已结束，退出。" >&2
+      exit 1
+    fi
     SPARK_USER="${INPUT_USER:-${DEFAULT_USER}}"
   else
-    read -r -p "请输入你的服务器 Linux 用户名: " SPARK_USER
+    if ! read -r -p "请输入你的服务器 Linux 用户名: " SPARK_USER; then
+      echo ""
+      echo "[提示] 输入已结束，退出。" >&2
+      exit 1
+    fi
   fi
   if [[ "${SPARK_USER}" =~ ^[a-z][a-z0-9_-]{1,30}$ ]]; then
     break

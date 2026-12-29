@@ -50,7 +50,7 @@ case "${CMD}" in
     mkdir -p "${CP_DIR}/state-snapshots"
     chmod 0700 "${CP_DIR}"
 
-    echo "[checkpoint] creating ${CP_DIR} ..."
+    echo "[checkpoint] creating ${CP_DIR} ..." >&2
 
     # 1. Backup /opt/spark-booking code (excluding venv & __pycache__)
     if [ -d /opt/spark-booking ]; then
@@ -75,10 +75,24 @@ case "${CMD}" in
       tar -czf "${CP_DIR}/etc-spark-booking.tar.gz" -C / etc/spark-booking
     fi
 
-    # 3. Online SQLite backup
+    # 3. Online SQLite backup (WAL-safe with busy timeout)
     if [ -f /var/lib/spark-booking/booking.db ]; then
-      if command -v sqlite3 >/dev/null 2>&1; then
-        sqlite3 /var/lib/spark-booking/booking.db ".backup '${CP_DIR}/booking.db'"
+      if command -v python3 >/dev/null 2>&1; then
+        python3 - "${CP_DIR}/booking.db" <<'PYEOF'
+import sqlite3, sys
+src = sqlite3.connect("/var/lib/spark-booking/booking.db", timeout=15.0)
+dst = sqlite3.connect(sys.argv[1])
+try:
+    src.execute("PRAGMA busy_timeout=15000;")
+    with dst:
+        src.backup(dst)
+finally:
+    dst.close()
+    src.close()
+PYEOF
+        chmod 0600 "${CP_DIR}/booking.db"
+      elif command -v sqlite3 >/dev/null 2>&1; then
+        sqlite3 /var/lib/spark-booking/booking.db ".timeout 15000" ".backup '${CP_DIR}/booking.db'"
         chmod 0600 "${CP_DIR}/booking.db"
       else
         cp -a /var/lib/spark-booking/booking.db "${CP_DIR}/booking.db"
@@ -121,7 +135,7 @@ case "${CMD}" in
       fi
     done
     if [ "${#SYS_EXISTING[@]}" -gt 0 ]; then
-      tar -czf "${CP_DIR}/system-configs.tar.gz" -C / "${SYS_EXISTING[@]}"
+      tar --exclude='run/spark-booking/enforcer.pid' -czf "${CP_DIR}/system-configs.tar.gz" -C / "${SYS_EXISTING[@]}"
     fi
 
     # 5. Live state snapshots

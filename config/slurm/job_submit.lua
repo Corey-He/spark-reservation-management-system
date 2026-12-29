@@ -15,6 +15,9 @@ local function read_state()
     end
     for line in f:lines() do
         local k, v = string.match(line, "^([A-Z0-9_]+)=(.*)$")
+        if v ~= nil then
+            v = string.gsub(v, "\r$", "")
+        end
         if k == "ACTIVE_UID" then
             st.active_uid = tonumber(v) or -1
         elseif k == "ACTIVE_USER" then
@@ -79,7 +82,7 @@ function slurm_job_modify(job_desc, job_rec, part_list, modify_uid)
     end
     local rem_min = math.max(1, math.floor((st.active_end_ts - now) / 60))
     local tl = job_desc.time_limit
-    if tl ~= nil and tl ~= slurm.NO_VAL and (tl == slurm.INFINITE or tl > rem_min) then
+    if tl ~= nil and tl ~= slurm.NO_VAL and (tl == 0 or tl == slurm.INFINITE or tl > rem_min) then
         job_desc.time_limit = rem_min
         slurm.log_user(
             "spark-booking: 已将修改后的作业最大运行时长限制为剩余预约时间（%d 分钟）。",

@@ -1,5 +1,7 @@
 import copy
 import os
+import secrets
+import sys
 import threading
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
@@ -18,6 +20,7 @@ _CFG_LOCK = threading.Lock()
 _CFG_CACHE: Optional[Tuple[str, Optional[int], Dict[str, Any]]] = None
 _KEY_LOCK = threading.Lock()
 _KEY_CACHE: Optional[Tuple[str, Optional[int], bytes]] = None
+_EPHEMERAL_FALLBACK_KEY: Optional[bytes] = None
 
 
 def get_config_path() -> Path:
@@ -91,12 +94,14 @@ def load_config(force_reload: bool = False) -> Dict[str, Any]:
             return copy.deepcopy(_CFG_CACHE[2])
         with path.open("r", encoding="utf-8") as f:
             data = yaml.safe_load(f) or {}
+        if not isinstance(data, dict):
+            data = {}
         _CFG_CACHE = (path_str, mtime_ns, copy.deepcopy(data))
         return copy.deepcopy(data)
 
 
 def load_session_key() -> bytes:
-    global _KEY_CACHE
+    global _KEY_CACHE, _EPHEMERAL_FALLBACK_KEY
     path = get_session_key_path()
     path_str = str(path)
     try:
@@ -113,11 +118,25 @@ def load_session_key() -> bytes:
             return _KEY_CACHE[2]
         key_bytes: Optional[bytes] = None
         if mtime_ns is not None:
-            raw = path.read_text(encoding="utf-8").strip()
-            if raw:
-                key_bytes = raw.encode("utf-8")
+            try:
+                raw = path.read_text(encoding="utf-8").strip()
+                if raw:
+                    key_bytes = raw.encode("utf-8")
+            except OSError:
+                key_bytes = None
         if key_bytes is None:
-            key_bytes = os.environ.get("SPARK_BOOKING_SECRET", "fallback-dev-secret-change-me").encode("utf-8")
+            env_secret = os.environ.get("SPARK_BOOKING_SECRET", "").strip()
+            if env_secret:
+                key_bytes = env_secret.encode("utf-8")
+            else:
+                if _EPHEMERAL_FALLBACK_KEY is None:
+                    _EPHEMERAL_FALLBACK_KEY = secrets.token_bytes(32)
+                    print(
+                        "[security] session.key missing/empty; using ephemeral random key",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                key_bytes = _EPHEMERAL_FALLBACK_KEY
         _KEY_CACHE = (path_str, mtime_ns, key_bytes)
         return key_bytes
 

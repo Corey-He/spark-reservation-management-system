@@ -1,3 +1,4 @@
+import os
 import pwd
 import sqlite3
 import time
@@ -16,6 +17,7 @@ CREATE TABLE IF NOT EXISTS users_meta (
     disk_quota_gb INTEGER NOT NULL DEFAULT 300,
     disabled INTEGER NOT NULL DEFAULT 0,
     dingtalk_mobile TEXT NOT NULL DEFAULT '',
+    token_version INTEGER NOT NULL DEFAULT 1,
     created_by TEXT NOT NULL DEFAULT 'system',
     created_at INTEGER NOT NULL
 );
@@ -42,6 +44,7 @@ CREATE TABLE IF NOT EXISTS reservations (
 );
 
 CREATE INDEX IF NOT EXISTS idx_res_status_time ON reservations(status, start_ts, end_ts);
+CREATE INDEX IF NOT EXISTS idx_res_status_end ON reservations(status, end_ts);
 CREATE INDEX IF NOT EXISTS idx_res_user ON reservations(username);
 
 CREATE TABLE IF NOT EXISTS unbooked_sessions (
@@ -60,6 +63,9 @@ CREATE TABLE IF NOT EXISTS audit_logs (
     detail TEXT NOT NULL DEFAULT ''
 );
 
+CREATE INDEX IF NOT EXISTS idx_audit_actor_id ON audit_logs(actor, id DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_logs(ts);
+
 CREATE TABLE IF NOT EXISTS notification_logs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts INTEGER NOT NULL,
@@ -71,6 +77,8 @@ CREATE TABLE IF NOT EXISTS notification_logs (
     sent INTEGER NOT NULL DEFAULT 0,
     response TEXT NOT NULL DEFAULT ''
 );
+
+CREATE INDEX IF NOT EXISTS idx_notif_ts ON notification_logs(ts);
 """
 
 NON_LOGIN_SHELL_NAMES = {"nologin", "false", "sync", "halt", "shutdown"}
@@ -80,9 +88,16 @@ EXCLUDED_SYSTEM_USERS = {"nobody", "slurm", "munge"}
 def get_conn() -> sqlite3.Connection:
     db_path = get_db_path()
     db_path.parent.mkdir(parents=True, exist_ok=True)
+    existed = db_path.exists()
     conn = sqlite3.connect(str(db_path), timeout=15.0, isolation_level=None)
+    if not existed and os.name == "posix":
+        try:
+            os.chmod(db_path, 0o600)
+        except OSError:
+            pass
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
     conn.execute("PRAGMA busy_timeout=10000;")
     conn.execute("PRAGMA foreign_keys=ON;")
     return conn
@@ -125,7 +140,7 @@ def upsert_user_meta(
     now: Optional[int] = None,
 ) -> None:
     ts = int(time.time()) if now is None else int(now)
-    disp = (display_name if display_name is not None else username).strip()[:64] or username
+    disp = " ".join(str(display_name if display_name is not None else username).split())[:64] or username
     conn.execute(
         """
         INSERT INTO users_meta
@@ -155,6 +170,15 @@ def init_db(cfg: Dict[str, Any]) -> None:
         conn.close()
 
     with db_session(immediate=True) as conn:
+        # Idempotent migration for existing databases missing token_version
+        cols = {
+            r["name"]
+            for r in conn.execute("PRAGMA table_info(users_meta)").fetchall()
+        }
+        if "token_version" not in cols:
+            conn.execute(
+                "ALTER TABLE users_meta ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1"
+            )
         # Sync human Linux accounts into users_meta without clobbering existing roles
         existing_rows = {
             r["username"]: dict(r)
@@ -287,19 +311,21 @@ def find_slot_conflict(
     now: Optional[int] = None,
 ) -> Optional[Dict[str, Any]]:
     sql = """
-        SELECT id, username, start_ts, end_ts, status FROM reservations
-        WHERE status IN ('approved', 'active')
-          AND start_ts < ?
-          AND end_ts > ?
+        SELECT r.id, r.username, COALESCE(u.display_name, '') AS display_name, r.start_ts, r.end_ts, r.status
+        FROM reservations r
+        LEFT JOIN users_meta u ON u.username = r.username
+        WHERE r.status IN ('approved', 'active')
+          AND r.start_ts < ?
+          AND r.end_ts > ?
     """
     params: List[Any] = [end_ts, start_ts]
     if now is not None:
-        sql += " AND end_ts > ?"
+        sql += " AND r.end_ts > ?"
         params.append(now)
     if exclude_id is not None:
-        sql += " AND id != ?"
+        sql += " AND r.id != ?"
         params.append(exclude_id)
-    sql += " ORDER BY start_ts ASC LIMIT 1"
+    sql += " ORDER BY r.start_ts ASC LIMIT 1"
     row = conn.execute(sql, params).fetchone()
     return dict(row) if row else None
 
@@ -341,14 +367,65 @@ def get_user_meta(conn: sqlite3.Connection, username: str) -> Optional[Dict[str,
 def get_active_reservation(conn: sqlite3.Connection, now: Optional[int] = None) -> Optional[Dict[str, Any]]:
     if now is not None:
         row = conn.execute(
-            "SELECT * FROM reservations WHERE status='active' AND end_ts > ? ORDER BY start_ts ASC LIMIT 1",
+            """
+            SELECT r.*, COALESCE(u.display_name, '') AS display_name
+            FROM reservations r
+            LEFT JOIN users_meta u ON u.username = r.username
+            WHERE r.status='active' AND r.end_ts > ?
+            ORDER BY r.start_ts ASC LIMIT 1
+            """,
             (now,),
         ).fetchone()
     else:
         row = conn.execute(
-            "SELECT * FROM reservations WHERE status='active' ORDER BY start_ts ASC LIMIT 1"
+            """
+            SELECT r.*, COALESCE(u.display_name, '') AS display_name
+            FROM reservations r
+            LEFT JOIN users_meta u ON u.username = r.username
+            WHERE r.status='active'
+            ORDER BY r.start_ts ASC LIMIT 1
+            """
         ).fetchone()
     return dict(row) if row else None
+
+
+def bump_user_token_version(conn: sqlite3.Connection, username: str) -> None:
+    conn.execute(
+        "UPDATE users_meta SET token_version = COALESCE(token_version, 1) + 1 WHERE username=?",
+        (username,),
+    )
+
+
+def run_db_maintenance(
+    conn: sqlite3.Connection,
+    now: int,
+    notification_retention_days: int = 180,
+    audit_retention_days: int = 0,
+) -> Dict[str, int]:
+    """Prune aged notification logs (and audit logs only when explicitly enabled)."""
+    deleted_notifications = 0
+    deleted_audits = 0
+    if notification_retention_days > 0:
+        cutoff = int(now) - int(notification_retention_days) * 86400
+        cur = conn.execute("DELETE FROM notification_logs WHERE ts < ?", (cutoff,))
+        deleted_notifications = max(0, int(cur.rowcount or 0))
+    if audit_retention_days > 0:
+        cutoff = int(now) - int(audit_retention_days) * 86400
+        cur = conn.execute("DELETE FROM audit_logs WHERE ts < ?", (cutoff,))
+        deleted_audits = max(0, int(cur.rowcount or 0))
+    return {
+        "deleted_notifications": deleted_notifications,
+        "deleted_audits": deleted_audits,
+    }
+
+
+def checkpoint_wal() -> None:
+    """Run a passive WAL checkpoint so long-running deployments keep WAL bounded."""
+    conn = get_conn()
+    try:
+        conn.execute("PRAGMA wal_checkpoint(PASSIVE);")
+    finally:
+        conn.close()
 
 
 def sync_existing_human_users(conn: sqlite3.Connection, default_quota_gb: int = 300) -> Tuple[int, int]:

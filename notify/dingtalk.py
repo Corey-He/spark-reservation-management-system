@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import json
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
@@ -57,6 +58,9 @@ class NotificationService:
         dt = self._dingtalk_cfg()
         if not (dt["global_enabled"] and dt["enabled"] and dt["webhook_url"]):
             return False, "reserved_disabled"
+        parsed_url = urllib.parse.urlsplit(dt["webhook_url"])
+        if parsed_url.scheme.lower() not in ("http", "https") or not parsed_url.netloc:
+            return False, "invalid_webhook_scheme"
         url = self._build_signed_url(dt["webhook_url"], dt["secret"])
         md_text = f"### {title}\n\n{content}"
         if at_mobiles:
@@ -92,6 +96,17 @@ class NotificationService:
                     return False, body[:500]
                 ok = resp.status == 200 and parsed.get("errcode") == 0
                 return ok, body[:500]
+        except urllib.error.HTTPError as e:
+            try:
+                err_body = e.read().decode("utf-8", errors="replace")[:500]
+            except Exception:
+                err_body = ""
+            finally:
+                try:
+                    e.close()
+                except Exception:
+                    pass
+            return False, f"http {e.code}: {err_body}" if err_body else f"http {e.code}: {e.reason}"
         except Exception as e:
             return False, f"error: {e}"
 

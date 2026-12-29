@@ -7,6 +7,7 @@ import pwd
 import re
 import signal
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -21,6 +22,7 @@ from common.db import EXCLUDED_SYSTEM_USERS, NON_LOGIN_SHELL_NAMES
 
 USERNAME_RE = re.compile(r"^[a-z][a-z0-9_-]{1,30}$")
 FUSER_PID_RE = re.compile(r"^(\d+)[A-Za-z]*$")
+PAM_NEW_AUTHTOK_REQD = 12
 
 GPU_ALL_DEVS = [
     "/dev/nvidia0",
@@ -97,6 +99,19 @@ def validate_username(username: str) -> bool:
     return bool(USERNAME_RE.match(username or ""))
 
 
+def validate_password(password: str) -> Tuple[bool, str]:
+    if not isinstance(password, str):
+        return False, "密码格式无效"
+    if len(password) < 6:
+        return False, "密码长度至少为 6 位"
+    if len(password) > 128:
+        return False, "密码长度不能超过 128 位"
+    for ch in password:
+        if ord(ch) < 32 or ord(ch) == 127:
+            return False, "密码不能包含换行或控制字符"
+    return True, "ok"
+
+
 def _validate_managed_human_user(username: str) -> Tuple[bool, str, Optional[pwd.struct_passwd]]:
     if not validate_username(username):
         return False, "用户名格式无效", None
@@ -115,15 +130,70 @@ def _validate_managed_human_user(username: str) -> Tuple[bool, str, Optional[pwd
     return True, "ok", entry
 
 
-def pam_authenticate_user(username: str, password: str) -> bool:
-    if not validate_username(username) or not password:
+def _read_shadow_fields(username: str) -> Optional[Tuple[str, str]]:
+    """Read (password_hash, lstchg) from /etc/shadow for username when accessible."""
+    if not validate_username(username):
+        return None
+    shadow_path = Path("/etc/shadow")
+    try:
+        content = shadow_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    prefix = f"{username}:"
+    for line in content.splitlines():
+        if line.startswith(prefix):
+            parts = line.split(":")
+            if len(parts) >= 3:
+                return parts[1], parts[2]
+            return None
+    return None
+
+
+def is_password_expired(username: str) -> bool:
+    """Return True if account password is valid (not locked) but marked expired (sp_lstchg == 0)."""
+    fields = _read_shadow_fields(username)
+    if fields is None:
         return False
+    pw_hash, lstchg = fields
+    if not pw_hash or pw_hash.startswith(("!", "*")):
+        return False
+    return lstchg.strip() == "0"
+
+
+def pam_authenticate_detailed(username: str, password: str) -> Tuple[bool, bool, str]:
+    """Authenticate via PAM, returning (ok, must_change_pw, reason)."""
+    if not validate_username(username) or not password:
+        return False, False, "invalid_input"
     try:
         import pam
         p = pam.pam()
-        return bool(p.authenticate(username, password, service="login"))
-    except Exception:
-        return False
+        try:
+            ok = bool(p.authenticate(username, password, service="login", resetcreds=False))
+        except TypeError:
+            ok = bool(p.authenticate(username, password, service="login"))
+    except Exception as e:
+        print(f"[auth] PAM exception for {username}: {e}", file=sys.stderr, flush=True)
+        return False, False, f"pam_exception: {e}"
+
+    if ok:
+        return True, is_password_expired(username), "ok"
+
+    code = getattr(p, "code", None)
+    reason = str(getattr(p, "reason", "") or "auth_failed")
+    if code == PAM_NEW_AUTHTOK_REQD:
+        fields = _read_shadow_fields(username)
+        if fields is not None and fields[0].startswith(("!", "*")):
+            print(f"[auth] PAM rejected locked account {username} with code={code}", file=sys.stderr, flush=True)
+            return False, False, "account_locked"
+        return True, True, "password_change_required"
+
+    print(f"[auth] PAM auth failed for {username}: code={code} reason={reason}", file=sys.stderr, flush=True)
+    return False, False, reason
+
+
+def pam_authenticate_user(username: str, password: str) -> bool:
+    ok, _, _ = pam_authenticate_detailed(username, password)
+    return ok
 
 
 def user_exists(username: str) -> bool:
@@ -143,6 +213,10 @@ def get_uid(username: str) -> Optional[int]:
 
 CONDA_BIN = "/opt/conda/bin/conda"
 CONDA_USER_TEMPLATE = "/opt/conda/envs/_user_default_template"
+
+
+def conda_provisioning_available() -> bool:
+    return os.path.exists(CONDA_BIN) and os.path.isdir(CONDA_USER_TEMPLATE)
 
 
 def _lchown_tree(root_path: Path, uid: int, gid: int) -> None:
@@ -191,6 +265,9 @@ def provision_user_conda(username: str) -> Tuple[bool, str]:
     envs_dir.mkdir(parents=True, exist_ok=True)
     pkgs_dir.mkdir(parents=True, exist_ok=True)
 
+    if condarc.is_symlink():
+        return False, "refusing to write symlinked .condarc"
+
     condarc_text = (
         "channels:\n"
         "  - conda-forge\n"
@@ -212,19 +289,22 @@ def provision_user_conda(username: str) -> Tuple[bool, str]:
         env_clone["HOME"] = str(home)
         env_clone["CONDA_ENVS_PATH"] = f"{envs_dir}:/opt/conda/envs"
         env_clone["CONDA_PKGS_DIRS"] = f"{pkgs_dir},/opt/conda/pkgs"
-        res = subprocess.run(
-            [
-                CONDA_BIN, "create",
-                "--prefix", str(default_env),
-                "--clone", CONDA_USER_TEMPLATE,
-                "--copy", "-y",
-            ],
-            env=env_clone,
-            text=True,
-            capture_output=True,
-            timeout=180,
-            check=False,
-        )
+        try:
+            res = subprocess.run(
+                [
+                    CONDA_BIN, "create",
+                    "--prefix", str(default_env),
+                    "--clone", CONDA_USER_TEMPLATE,
+                    "--copy", "-y",
+                ],
+                env=env_clone,
+                text=True,
+                capture_output=True,
+                timeout=180,
+                check=False,
+            )
+        except (subprocess.TimeoutExpired, OSError) as e:
+            return False, f"conda clone error: {e}"
         if res.returncode != 0:
             return False, res.stderr.strip() or res.stdout.strip() or "conda clone failed"
 
@@ -236,22 +316,30 @@ def provision_user_conda(username: str) -> Tuple[bool, str]:
     if kernel_py.exists():
         local_share = home / ".local" / "share" / "jupyter"
         local_share.mkdir(parents=True, exist_ok=True)
-        subprocess.run(
-            [
-                str(kernel_py), "-m", "ipykernel", "install",
-                "--prefix", str(home / ".local"),
-                "--name", "default",
-                "--display-name", "个人默认环境 (default)",
-            ],
-            env={**os.environ, "HOME": str(home)},
-            capture_output=True,
-            timeout=60,
-            check=False,
-        )
+        try:
+            k_res = subprocess.run(
+                [
+                    str(kernel_py), "-m", "ipykernel", "install",
+                    "--prefix", str(home / ".local"),
+                    "--name", "default",
+                    "--display-name", "个人默认环境 (default)",
+                ],
+                env={**os.environ, "HOME": str(home)},
+                text=True,
+                capture_output=True,
+                timeout=60,
+                check=False,
+            )
+            if k_res.returncode != 0:
+                return False, k_res.stderr.strip() or k_res.stdout.strip() or "ipykernel install failed"
+        except (subprocess.TimeoutExpired, OSError) as e:
+            return False, f"ipykernel install error: {e}"
         _lchown_tree(home / ".local", uid, gid)
 
     # Append idempotent interactive-only auto-activation block to .bashrc
     bashrc = home / ".bashrc"
+    if bashrc.is_symlink():
+        return False, "refusing to write symlinked .bashrc"
     marker = "# spark-booking: personal conda default"
     content = bashrc.read_text(encoding="utf-8", errors="ignore") if bashrc.exists() else ""
     if marker not in content:
@@ -282,6 +370,8 @@ def provision_user_conda(username: str) -> Tuple[bool, str]:
 
 def _ensure_umask_in_bashrc(home_dir: Path, uid: int, gid: int) -> None:
     bashrc = home_dir / ".bashrc"
+    if bashrc.is_symlink():
+        return
     marker = "# spark-booking: isolate user files"
     content = ""
     if bashrc.exists():
@@ -302,11 +392,13 @@ def create_linux_user(
     mount: str = "/",
     force_change_pw: bool = False,
     slurm_default_account: Optional[str] = None,
+    provision_conda: bool = True,
 ) -> Tuple[bool, str, Optional[int]]:
     if not validate_username(username):
         return False, "用户名格式无效（需以小写字母开头，仅含小写字母/数字/_/-，长度2-31）", None
-    if len(password) < 6:
-        return False, "初始密码长度至少为 6 位", None
+    ok_pw, msg_pw = validate_password(password)
+    if not ok_pw:
+        return False, msg_pw, None
     if user_exists(username):
         return False, f"系统用户 {username} 已存在", None
 
@@ -323,6 +415,8 @@ def create_linux_user(
 
     entry = pwd.getpwnam(username)
     home_dir = Path(entry.pw_dir)
+    home_dir.mkdir(parents=True, exist_ok=True)
+    os.chown(home_dir, entry.pw_uid, entry.pw_gid)
     os.chmod(home_dir, 0o700)
     _ensure_umask_in_bashrc(home_dir, entry.pw_uid, entry.pw_gid)
 
@@ -342,9 +436,10 @@ def create_linux_user(
     if not ok_sl:
         notes.append(f"Slurm 记账注册警告: {msg_sl}")
 
-    ok_cd, msg_cd = provision_user_conda(username)
-    if not ok_cd:
-        notes.append(f"个人 Conda 环境初始化警告: {msg_cd}")
+    if provision_conda:
+        ok_cd, msg_cd = provision_user_conda(username)
+        if not ok_cd:
+            notes.append(f"个人 Conda 环境初始化警告: {msg_cd}")
 
     return True, ("; ".join(notes) if notes else "ok"), entry.pw_uid
 
@@ -353,8 +448,9 @@ def set_user_password(username: str, password: str) -> Tuple[bool, str]:
     ok, msg, _ = _validate_managed_human_user(username)
     if not ok:
         return False, msg
-    if len(password) < 6:
-        return False, "密码长度至少 6 位"
+    ok_pw, msg_pw = validate_password(password)
+    if not ok_pw:
+        return False, msg_pw
     res = _run(["/usr/sbin/chpasswd"], input_text=f"{username}:{password}\n")
     if res.returncode != 0:
         return False, res.stderr.strip() or "chpasswd 失败"
@@ -470,6 +566,53 @@ def get_slice_status(uid: int) -> Dict[str, str]:
             if "=" in line:
                 k, v = line.split("=", 1)
                 out[k.strip()] = v.strip()
+    return out
+
+
+def get_slice_statuses_batch(uids: List[int]) -> Dict[int, Dict[str, str]]:
+    if not uids:
+        return {}
+    units = [f"user-{int(uid)}.slice" for uid in uids]
+    res = _run(
+        [
+            "/usr/bin/systemctl",
+            "show",
+            *units,
+            "-p", "Id",
+            "-p", "CPUQuotaPerSecUSec",
+            "-p", "CPUWeight",
+            "-p", "MemoryHigh",
+            "-p", "MemoryMax",
+            "-p", "MemorySwapMax",
+            "-p", "MemoryCurrent",
+        ],
+        c_locale=True,
+    )
+    out: Dict[int, Dict[str, str]] = {int(uid): {} for uid in uids}
+    if res.returncode != 0 or not res.stdout.strip():
+        return out
+    cur: Dict[str, str] = {}
+    blocks: List[Dict[str, str]] = []
+    for raw_line in res.stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            if cur:
+                blocks.append(cur)
+                cur = {}
+            continue
+        if "=" in line:
+            k, v = line.split("=", 1)
+            cur[k.strip()] = v.strip()
+    if cur:
+        blocks.append(cur)
+    for blk in blocks:
+        unit_id = blk.get("Id", "")
+        m = re.match(r"^user-(\d+)\.slice$", unit_id)
+        if m:
+            uid = int(m.group(1))
+            blk_copy = dict(blk)
+            blk_copy.pop("Id", None)
+            out[uid] = blk_copy
     return out
 
 
@@ -716,7 +859,7 @@ def get_gpu_status() -> Dict[str, Any]:
     return info
 
 
-def get_system_stats() -> Dict[str, Any]:
+def get_system_stats(mount: str = "/") -> Dict[str, Any]:
     cpu_count = os.cpu_count() or 1
     load1, load5, load15 = os.getloadavg()
     mem: Dict[str, int] = {}
@@ -735,7 +878,7 @@ def get_system_stats() -> Dict[str, Any]:
     swap_total_gb = round(mem.get("SwapTotal", 0) / (1024 * 1024), 1)
     swap_used_gb = round((mem.get("SwapTotal", 0) - mem.get("SwapFree", 0)) / (1024 * 1024), 1)
 
-    st = os.statvfs("/")
+    st = os.statvfs(mount or "/")
     disk_total_gb = round((st.f_blocks * st.f_frsize) / (1024 ** 3), 1)
     disk_avail_gb = round((st.f_bavail * st.f_frsize) / (1024 ** 3), 1)
     disk_used_gb = round(max(0.0, disk_total_gb - disk_avail_gb), 1)
@@ -774,6 +917,19 @@ def read_proc_stat_totals() -> Tuple[int, int]:
     total = sum(vals)
     idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
     return total, idle
+
+
+def get_system_boot_time() -> Optional[int]:
+    """Return UNIX timestamp of host boot from /proc/stat btime."""
+    try:
+        for line in Path("/proc/stat").read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("btime "):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    return int(parts[1])
+    except OSError:
+        pass
+    return None
 
 
 def get_cpu_freq_ghz() -> Optional[float]:
@@ -834,13 +990,26 @@ def get_host_sensors() -> Dict[str, Any]:
                     continue
 
             if not any(tok in name for tok in ("gpu", "nvidia", "nvme")):
-                for pf in list(hdir.glob("power*_input")) + list(hdir.glob("power*_average")):
+                power_channels: Dict[str, float] = {}
+                for pf in sorted(hdir.glob("power*_input")):
+                    chan = pf.name.rsplit("_", 1)[0]
                     try:
                         pw = int(pf.read_text(encoding="utf-8", errors="ignore").strip()) / 1_000_000.0
                         if 0.0 <= pw < 2000.0:
-                            cpu_powers.append(pw)
+                            power_channels[chan] = pw
                     except (OSError, ValueError):
                         continue
+                for pf in sorted(hdir.glob("power*_average")):
+                    chan = pf.name.rsplit("_", 1)[0]
+                    if chan in power_channels:
+                        continue
+                    try:
+                        pw = int(pf.read_text(encoding="utf-8", errors="ignore").strip()) / 1_000_000.0
+                        if 0.0 <= pw < 2000.0:
+                            power_channels[chan] = pw
+                    except (OSError, ValueError):
+                        continue
+                cpu_powers.extend(power_channels.values())
 
     if not cpu_temps:
         tz_root = Path("/sys/class/thermal")
@@ -853,10 +1022,13 @@ def get_host_sensors() -> Dict[str, Any]:
                 except (OSError, ValueError):
                     continue
 
+    positive_fans = [rpm for rpm in fan_rpms if rpm > 0]
+    chosen_fans = positive_fans if positive_fans else fan_rpms
+
     return {
         "cpu_temp_c": round(max(cpu_temps), 1) if cpu_temps else None,
         "nvme_temp_c": round(max(nvme_temps), 1) if nvme_temps else None,
-        "fan_rpm": int(round(sum(fan_rpms) / len(fan_rpms))) if fan_rpms else None,
+        "fan_rpm": int(round(sum(chosen_fans) / len(chosen_fans))) if chosen_fans else None,
         "cpu_power_w": round(sum(cpu_powers), 2) if cpu_powers else None,
     }
 
@@ -877,14 +1049,52 @@ def _get_running_jupyter_users() -> Set[str]:
     )
     if res.returncode != 0 or not res.stdout.strip():
         return users
+    units: List[str] = []
     for line in res.stdout.splitlines():
         parts = line.split()
         if not parts:
             continue
         unit = parts[0]
+        units.append(unit)
         m = re.match(r"^jupyter-(.+)-singleuser\.service$", unit)
         if m:
             users.add(m.group(1))
+    if units:
+        show_res = _run(
+            ["/usr/bin/systemctl", "show", *units, "-p", "Id", "-p", "MainPID"],
+            c_locale=True,
+        )
+        if show_res.returncode == 0 and show_res.stdout.strip():
+            cur_id = ""
+            cur_pid = 0
+            pairs: List[Tuple[str, int]] = []
+            for raw_line in show_res.stdout.splitlines():
+                line = raw_line.strip()
+                if not line:
+                    if cur_id and cur_pid > 0:
+                        pairs.append((cur_id, cur_pid))
+                    cur_id = ""
+                    cur_pid = 0
+                    continue
+                if line.startswith("Id="):
+                    cur_id = line[3:].strip()
+                elif line.startswith("MainPID="):
+                    val = line[8:].strip()
+                    cur_pid = int(val) if val.isdigit() else 0
+            if cur_id and cur_pid > 0:
+                pairs.append((cur_id, cur_pid))
+            for unit_id, main_pid in pairs:
+                puid, _ = get_pid_uid_and_comm(main_pid)
+                if puid is not None and puid >= 1000:
+                    try:
+                        real_user = pwd.getpwuid(puid).pw_name
+                        # Prefer resolved Linux username over systemd-escaped unit fragment
+                        m = re.match(r"^jupyter-(.+)-singleuser\.service$", unit_id)
+                        if m and m.group(1) != real_user:
+                            users.discard(m.group(1))
+                        users.add(real_user)
+                    except KeyError:
+                        pass
     return users
 
 
@@ -977,6 +1187,53 @@ def get_all_user_slice_usage(users: List[Dict[str, Any]]) -> Dict[str, Dict[str,
     return out
 
 
+def get_slice_statuses_batch(uids: List[int]) -> Dict[int, Dict[str, str]]:
+    if not uids:
+        return {}
+    units = [f"user-{int(uid)}.slice" for uid in uids]
+    res = _run(
+        [
+            "/usr/bin/systemctl",
+            "show",
+            *units,
+            "-p", "Id",
+            "-p", "CPUQuotaPerSecUSec",
+            "-p", "CPUWeight",
+            "-p", "MemoryHigh",
+            "-p", "MemoryMax",
+            "-p", "MemorySwapMax",
+            "-p", "MemoryCurrent",
+        ],
+        c_locale=True,
+    )
+    out: Dict[int, Dict[str, str]] = {int(uid): {} for uid in uids}
+    if res.returncode != 0 or not res.stdout.strip():
+        return out
+    cur: Dict[str, str] = {}
+    blocks: List[Dict[str, str]] = []
+    for raw_line in res.stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            if cur:
+                blocks.append(cur)
+                cur = {}
+            continue
+        if "=" in line:
+            k, v = line.split("=", 1)
+            cur[k.strip()] = v.strip()
+    if cur:
+        blocks.append(cur)
+    for blk in blocks:
+        unit_id = blk.get("Id", "")
+        m = re.match(r"^user-(\d+)\.slice$", unit_id)
+        if m:
+            uid = int(m.group(1))
+            blk_copy = dict(blk)
+            blk_copy.pop("Id", None)
+            out[uid] = blk_copy
+    return out
+
+
 def _scan_proc_gpu_pids(uid: int, existing_devs: Set[str]) -> Set[int]:
     pids: Set[int] = set()
     proc_dir = Path("/proc")
@@ -1031,23 +1288,35 @@ def _find_user_gpu_pids(uid: int) -> Set[int]:
     return pids
 
 
-def _terminate_pids(pids: Set[int], wait_seconds: float = 10.0) -> Tuple[List[int], List[int]]:
+def _terminate_pids(
+    pids: Set[int],
+    wait_seconds: float = 10.0,
+    expected_uid: Optional[int] = None,
+) -> Tuple[List[int], List[int]]:
     if not pids:
         return [], []
     termed: List[int] = []
     for pid in sorted(pids):
+        if expected_uid is not None:
+            puid, _ = get_pid_uid_and_comm(pid)
+            if puid != expected_uid:
+                continue
         try:
             os.kill(pid, signal.SIGTERM)
             termed.append(pid)
         except OSError:
             pass
 
-    deadline = time.time() + wait_seconds
+    deadline = time.monotonic() + wait_seconds
     alive = set(termed)
-    while alive and time.time() < deadline:
+    while alive and time.monotonic() < deadline:
         time.sleep(0.5)
         still: Set[int] = set()
         for pid in alive:
+            if expected_uid is not None:
+                puid, _ = get_pid_uid_and_comm(pid)
+                if puid != expected_uid:
+                    continue
             try:
                 os.kill(pid, 0)
                 still.add(pid)
@@ -1059,6 +1328,10 @@ def _terminate_pids(pids: Set[int], wait_seconds: float = 10.0) -> Tuple[List[in
 
     killed: List[int] = []
     for pid in sorted(alive):
+        if expected_uid is not None:
+            puid, _ = get_pid_uid_and_comm(pid)
+            if puid != expected_uid:
+                continue
         try:
             os.kill(pid, signal.SIGKILL)
             killed.append(pid)
@@ -1078,17 +1351,21 @@ def notify_user_ttys(username: str, message: str) -> int:
         for pts in pts_dir.iterdir():
             if not pts.name.isdigit():
                 continue
+            fd = None
             try:
-                st = pts.stat()
+                fd = os.open(str(pts), os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
+                st = os.fstat(fd)
                 if st.st_uid == uid:
-                    fd = os.open(str(pts), os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
-                    try:
-                        os.write(fd, banner.encode("utf-8", errors="ignore"))
-                        sent += 1
-                    finally:
-                        os.close(fd)
+                    os.write(fd, banner.encode("utf-8", errors="ignore"))
+                    sent += 1
             except OSError:
                 continue
+            finally:
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
     return sent
 
 
@@ -1221,17 +1498,21 @@ def cancel_slurm_user_jobs(username: str, wait_seconds: float = 10.0) -> Dict[st
     if not slurm_available():
         return {"cancelled": [], "remaining": 0}
     q_before = _run(["/usr/bin/squeue", "-h", "-u", username, "-o", "%i:%T"], c_locale=True)
-    jobs = [line.strip() for line in q_before.stdout.splitlines() if line.strip()]
-    if jobs:
+    jobs = [line.strip() for line in q_before.stdout.splitlines() if line.strip()] if q_before.returncode == 0 else []
+    if jobs or q_before.returncode != 0:
         _run(["/usr/bin/scancel", "-u", username], c_locale=True)
-        deadline = time.time() + wait_seconds
-        while time.time() < deadline:
+        deadline = time.monotonic() + wait_seconds
+        while time.monotonic() < deadline:
             q_now = _run(["/usr/bin/squeue", "-h", "-u", username, "-o", "%i"], c_locale=True)
-            if not q_now.stdout.strip():
+            if q_now.returncode == 0 and not q_now.stdout.strip():
                 break
             time.sleep(0.5)
+    q_mid = _run(["/usr/bin/squeue", "-h", "-u", username, "-o", "%i"], c_locale=True)
+    if q_mid.returncode == 0 and q_mid.stdout.strip():
+        _run(["/usr/bin/scancel", "-f", "-s", "KILL", "-u", username], c_locale=True)
+        time.sleep(0.5)
     q_after = _run(["/usr/bin/squeue", "-h", "-u", username, "-o", "%i"], c_locale=True)
-    rem = len([line for line in q_after.stdout.splitlines() if line.strip()])
+    rem = len([line for line in q_after.stdout.splitlines() if line.strip()]) if q_after.returncode == 0 else 0
     return {"cancelled": jobs, "remaining": rem}
 
 
@@ -1257,7 +1538,7 @@ def hard_reclaim_user(
 
     # 2. Kill GPU compute processes owned by user (never touching desktop Xorg/gnome-shell)
     gpu_pids = _find_user_gpu_pids(uid)
-    gpu_termed, gpu_killed = _terminate_pids(gpu_pids, wait_seconds=10.0)
+    gpu_termed, gpu_killed = _terminate_pids(gpu_pids, wait_seconds=10.0, expected_uid=uid)
 
     # 3. Drop user slice immediately to unbooked limits
     slice_ok, slice_msg = apply_slice_limits(uid, unbooked_quota)
@@ -1272,7 +1553,7 @@ def hard_reclaim_user(
                 continue
             cand_pids.add(pid)
         if cand_pids:
-            extra_termed, extra_killed = _terminate_pids(cand_pids, wait_seconds=5.0)
+            extra_termed, extra_killed = _terminate_pids(cand_pids, wait_seconds=5.0, expected_uid=uid)
 
     return {
         "username": username,
@@ -1337,8 +1618,8 @@ def evict_unbooked_user(username: str, uid: int, reason: str = "非预约连续�
         cancel_slurm_user_jobs(username, wait_seconds=5.0)
     _stop_user_jupyter_units(username, uid)
     t1 = _run(["/usr/bin/pkill", "-TERM", "-u", str(uid)], c_locale=True)
-    deadline = time.time() + 5.0
-    while time.time() < deadline:
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
         if not get_user_pids(uid):
             break
         time.sleep(0.4)
