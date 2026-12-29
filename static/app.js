@@ -66,6 +66,7 @@ const EVENT_TYPE_LABEL = {
   hard_reclaim: "已释放资源",
   unbooked_login_warn: "未预约超时提醒",
   unbooked_evicted: "未预约超时退出",
+  admin_jupyter_idle_stopped: "空闲 JupyterLab 回收",
   dingtalk_test: "接口测试",
 };
 
@@ -83,11 +84,14 @@ const AUDIT_ACTION_LABEL = {
   user_display_name_update: "修改显示昵称",
   user_lock_toggle: "禁用/启用账号",
   booking_activated: "预约自动生效",
+  booking_continued: "连续预约无缝续接",
   booking_expired: "预约到期结束",
   auto_reject_expired: "过期自动驳回",
   cancelled_gpu_idle: "GPU 空闲取消",
   cancelled_user_disabled: "禁用自动取消",
   hard_reclaim: "到期资源回收",
+  slurm_job_extended: "自动延长 Slurm 时长",
+  admin_jupyter_idle_stopped: "空闲 JupyterLab 自动回收",
   unbooked_6h_evict: "未预约超时退出",
 };
 
@@ -355,6 +359,7 @@ function applyPublicInfo(info) {
   const idleWarnH = fmtHumanHours((Number(pol.gpu_idle_warn_minutes) || 300) / 60);
   const idleCancelH = fmtHumanHours((Number(pol.gpu_idle_cancel_minutes) || 360) / 60);
   const maxAdvDays = Math.max(1, Number(pol.max_advance_days) || 14);
+  const gapMin = Math.max(0, Number(pol.contiguous_gap_minutes ?? 5));
   state.maxAdvanceDays = maxAdvDays;
   syncBookingInputBounds();
 
@@ -374,7 +379,7 @@ function applyPublicInfo(info) {
   if (rulesMini) {
     rulesMini.innerHTML = `
       <div>• 最多可预约未来 <strong>${esc(maxAdvDays)} 天内</strong>，不可选过去时间。</div>
-      <div>• 生效后独占 GPU，支持 <code>sbatch</code>/<code>srun</code>。</div>
+      <div>• 生效后独占 GPU，同人连续预约（间隔 ≤ ${esc(gapMin)} 分钟）不中断任务。</div>
       <div>• GPU 空闲 <strong>${esc(idleWarnH)} 小时</strong>提醒，满 <strong>${esc(idleCancelH)} 小时</strong>自动释放。</div>
       <div>• 未预约普通用户无 GPU，单次在线 ≤ <strong>${esc(maxLoginH)} 小时</strong>。</div>
     `;
@@ -644,14 +649,21 @@ async function loadOverview() {
   const afterBtn = $("btn-start-after-active");
   if (act) {
     const actDisp = fmtUserDisplay(act.username, act.display_name);
+    const chainEnd = Number(act.chain_end_ts || act.end_ts || 0);
     $("stat-owner").textContent = actDisp;
     $("stat-owner").title = actDisp !== act.username ? `系统账号：${act.username}` : "";
-    const remMin = Math.max(0, Math.round((act.end_ts - r.data.server_time) / 60));
-    $("stat-owner-sub").textContent = `至 ${fmtShortDateTime(act.end_ts)} · 剩 ${fmtHumanMinutes(remMin)}`;
+    const remMin = Math.max(0, Math.round((chainEnd - r.data.server_time) / 60));
+    if (act.is_bridged) {
+      $("stat-owner-sub").textContent = `连续续接中 · 至 ${fmtShortDateTime(chainEnd)} · 剩 ${fmtHumanMinutes(remMin)}`;
+    } else if (chainEnd > Number(act.end_ts || 0)) {
+      $("stat-owner-sub").textContent = `连续至 ${fmtShortDateTime(chainEnd)} · 剩 ${fmtHumanMinutes(remMin)}`;
+    } else {
+      $("stat-owner-sub").textContent = `至 ${fmtShortDateTime(act.end_ts)} · 剩 ${fmtHumanMinutes(remMin)}`;
+    }
     if (afterBtn) {
       afterBtn.classList.remove("hidden");
-      afterBtn.textContent = `接档 ${fmtShortDateTime(act.end_ts)}`;
-      afterBtn.dataset.endTs = String(act.end_ts);
+      afterBtn.textContent = `接档 ${fmtShortDateTime(chainEnd)}`;
+      afterBtn.dataset.endTs = String(chainEnd);
     }
   } else {
     $("stat-owner").textContent = "当前空闲";

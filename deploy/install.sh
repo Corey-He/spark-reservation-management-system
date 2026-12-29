@@ -114,7 +114,7 @@ for f in checkpoint.sh rollback.sh install.sh uninstall.sh; do
     install -m 0755 -o root -g root "${REPO_ROOT}/deploy/${f}" "${APP_DIR}/deploy/${f}"
   fi
 done
-for sub in modprobe.d gdm3; do
+for sub in modprobe.d gdm3 logrotate.d; do
   if [ -d "${REPO_ROOT}/deploy/${sub}" ]; then
     rm -rf "${APP_DIR:?}/deploy/${sub}"
     mkdir -p "${APP_DIR}/deploy/${sub}"
@@ -255,6 +255,24 @@ fi
 
 copy_if_changed "${REPO_ROOT}/deploy/profile.d/90-spark-conda.sh" /etc/profile.d/90-spark-conda.sh 0644 root:root || true
 copy_if_changed "${REPO_ROOT}/deploy/profile.d/99-spark-booking-status.sh" /etc/profile.d/99-spark-booking-status.sh 0644 root:root || true
+
+if [ -d /etc/logrotate.d ] && [ -f "${REPO_ROOT}/deploy/logrotate.d/spark-slurm" ]; then
+  HAS_DISTRO_SLURM_LR=0
+  for lr_file in /etc/logrotate.d/*; do
+    [ -f "${lr_file}" ] || continue
+    [ "$(basename "${lr_file}")" = "spark-slurm" ] && continue
+    if grep -qs "/var/log/slurm/slurmctld.log" "${lr_file}" 2>/dev/null; then
+      HAS_DISTRO_SLURM_LR=1
+      break
+    fi
+  done
+  if [ "${HAS_DISTRO_SLURM_LR}" -eq 1 ]; then
+    rm -f /etc/logrotate.d/spark-slurm
+    echo "      跳过 /etc/logrotate.d/spark-slurm（系统发行版已包含 Slurm 日志轮转规则）"
+  else
+    copy_if_changed "${REPO_ROOT}/deploy/logrotate.d/spark-slurm" /etc/logrotate.d/spark-slurm 0644 root:root || true
+  fi
+fi
 
 copy_if_changed "${REPO_ROOT}/deploy/systemd/spark-booking-enforcer.service" /etc/systemd/system/spark-booking-enforcer.service 0644 root:root || true
 copy_if_changed "${REPO_ROOT}/deploy/systemd/spark-booking-web.service" /etc/systemd/system/spark-booking-web.service 0644 root:root || true

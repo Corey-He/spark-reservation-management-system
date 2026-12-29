@@ -215,6 +215,10 @@ c.SystemdSpawner.args = [
     "--ServerApp.kernel_spec_manager_class=nb_conda_kernels.CondaKernelSpecManager",
     "--CondaKernelSpecManager.env_filter=.*(_user_default_template|jupyterhub)$",
     "--CondaKernelSpecManager.name_format={{0}}",
+    "--MappingKernelManager.cull_idle_timeout=21600",
+    "--MappingKernelManager.cull_interval=600",
+    "--MappingKernelManager.cull_busy=False",
+    "--MappingKernelManager.cull_connected=True",
 ]
 c.Spawner.start_timeout = 90
 c.Spawner.http_timeout = 60

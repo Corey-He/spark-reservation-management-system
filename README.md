@@ -16,13 +16,14 @@
 - **个人磁盘存储空间**：基于 ext4 `usrquota` 强制限制每个用户软限 `285 GB` / 硬限 **`300 GB`**（个人目录 `/home/<user>` 文件存储上限，与整机运行内存无关，可在管理员后台调整）。
 - **隔离普通用户账号**：管理员指定初始账号与密码一键开户，创建私有用户组、无 `sudo`/`docker`、主目录 `/home/<user>` 权限 **`0700`** + 默认 `umask 077`（各用户目录互不可读），并自动同步注册到 `slurmdbd` 记账账户 `users`。
 - **48 小时免审批上限 + 14 天预约窗口**：最多仅可预约当前系统时间起未来 **14 天内**的时段（禁止预约过去时间段）；普通用户“进行中剩余 + 未来已预约/待审批 + 本次申请”超过 **48 小时**时，前后端强制进行**两次确认**，确认后标记为 **“待管理员审批”**，管理员在后台批准后生效。
-- **实时动态性能监控与在线资源视图**：后台守护进程每 3 秒采集一次 CPU 使用率/频率、GPU 使用率/显存控制器占用/温度/功耗、统一内存与风扇转速（零依赖 SVG 实时曲线，支持 3/5/15 分钟窗口及悬停查看数值）；管理员可实时查看所有在线用户的会话方式（本地桌面 / SSH / JupyterHub）、CPU 与内存占用。
+- **实时动态性能监控与在线资源视图**：后台守护进程在有网页端访问监控时每 **3 秒**采样一次（无人查看时自动降频至 **15 秒**以减少子进程开销），采集 CPU 使用率/频率、GPU 使用率/显存控制器占用/温度/功耗、统一内存与风扇转速（零依赖 SVG 实时曲线，支持 3/5/15 分钟窗口及悬停查看数值）；管理员可实时查看所有在线用户的会话方式（本地桌面 / SSH / JupyterHub）、CPU 与内存占用。
 - **按操作人聚合的审计日志**：管理员审计日志按操作人分组并按最近操作时间倒序排列，点击任意操作人即可弹窗查看该人历史操作明细。
 - **到期自动释放与资源回收**：预约结束、提前结束或 GPU 连续空闲满 6 小时时，立即同步执行：
   1. 更新 `slurm_active.env` 封锁新作业提交；
   2. 执行 `scancel -u <user>` 取消该用户全部 `RUNNING` / `PENDING` Slurm 作业；
   3. 收回 `/dev/nvidia*` POSIX ACL 并清理残留 GPU 计算进程（保护本地桌面 `Xorg`/`gnome-shell`）；
   4. 将 `user-<uid>.slice` 立即恢复为未预约默认配额，写入审计日志与通知日志。
+  - *连续预约无缝续接*：若同一用户紧邻的下一段已批准预约与当前时段间隔不超过 **5 分钟**（可在配置 `policy.contiguous_gap_minutes` 调整），系统不回收 GPU、Slurm 作业及 cgroup 配额，Slurm 作业时长上限自动对齐整条连续预约链终点（并自动延长此前已被截断的 `sbatch` 作业时长），且不会提前发送误导性的到期清理提醒。
 - **Slurm + `slurmdbd` + MariaDB 完整记账**：无 `InvalidAccount` 错误，作业排队原因清晰显示 `(Resources)`，`sacct` 完整记录历史作业与 `AllocTRES`；Web 首页实时展示当前 Slurm 作业队列。
 - **Web 高优先级保护**：不预留死 1C/2G 核心与内存，使用 `systemd` 保护（`CPUWeight=500`、`CPUQuota=100%`、`MemoryLow=256M`、`MemoryMax=1G`、`OOMScoreAdjust=-800`）。
 - **钉钉通知预留接口**：内置 `DingTalkNotifier`（HMAC-SHA256 加签 + Markdown 卡片 + `@指定手机号` + 后台测试按钮），默认关闭并记录全量日志，后续填写配置即可启用。
@@ -31,7 +32,7 @@
   - `/opt/conda` 部署 Miniforge3 并全局收紧为 `chmod -R a-w,a+rX`（仅 `root`/管理员经 `sudo` 可维护升级）；
   - 公共只读科研环境 `/opt/conda/envs/sci-public` 集成科学计算栈与主机 CUDA 13.0 激活钩子，并注册全局只读 Jupyter kernel；
   - 新建用户自动通过 `--copy` 克隆生成个人 `/home/<user>/.conda/envs/default`（严格归属用户、`0700` 隔离、计入 300G 磁盘配额、与其它用户零串扰），全局启用 `PYTHONNOUSERSITE=1` 与 `PIP_USER=0` 防止只读环境 `pip` 回退污染 `~/.local`，交互式登录自动激活 `default`；用户可自由在个人主目录新建自定义环境；
-  - JupyterHub（端口 `8000`）采用 `SystemdSpawner` 将每个用户的单机 JupyterLab 绑定至 `user-<uid>.slice`，严格继承预约系统的 CPU/内存/Swap/GPU/6h 清退限制，并通过 `nb_conda_kernels` 自动发现 `sci-public`、`default` 及用户自建环境。
+  - JupyterHub（端口 `8000`）采用 `SystemdSpawner` 将每个用户的单机 JupyterLab 绑定至 `user-<uid>.slice`，严格继承预约系统的 CPU/内存/Swap/GPU/6h 清退限制，并通过 `nb_conda_kernels` 自动发现 `sci-public`、`default` 及用户自建环境；同时启用空闲 Kernel 6 小时自动回收与管理员未预约空闲 JupyterLab 6 小时自动停止（不影响 SSH/桌面）。
 
 ---
 
@@ -121,9 +122,10 @@ sudo bash deploy/install.sh
    ```
 
 ### 检查点与回退
-升级部署前 `deploy/install.sh` 会自动在 `/var/backups/spark-booking/checkpoints/` 下创建全量检查点；也可手动操作：
+升级部署前 `deploy/install.sh` 会自动在 `/var/backups/spark-booking/checkpoints/` 下创建全量检查点（默认自动保留最近 30 份，可通过 `SPARK_BOOKING_MAX_CHECKPOINTS` 调整）；也可手动操作：
 ```bash
 sudo bash /opt/spark-booking/deploy/checkpoint.sh create <label>   # 手动创建检查点
+sudo bash /opt/spark-booking/deploy/checkpoint.sh prune 20         # 手动仅保留最近 20 份检查点
 sudo bash /opt/spark-booking/deploy/rollback.sh --list             # 查看检查点列表
 sudo bash /opt/spark-booking/deploy/rollback.sh --dry-run <id>     # 预演并校验完整性
 sudo bash /opt/spark-booking/deploy/rollback.sh <id>               # 回退代码与系统配置（保留当前数据库）

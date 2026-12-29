@@ -53,6 +53,13 @@ def get_metrics_json_path() -> Path:
     return get_run_dir() / "metrics.json"
 
 
+def get_metrics_touch_path() -> Path:
+    override = os.environ.get("SPARK_BOOKING_METRICS_TOUCH")
+    if override:
+        return Path(override)
+    return get_run_dir() / "metrics.touch"
+
+
 def get_enforcer_pid_path() -> Path:
     override = os.environ.get("SPARK_BOOKING_ENFORCER_PID")
     if override:
@@ -154,3 +161,45 @@ def get_slurm_default_account(cfg: Dict[str, Any]) -> str:
     slurm_cfg = (cfg or {}).get("slurm", {}) or {}
     acct = str(slurm_cfg.get("default_account") or "users").strip()
     return acct or "users"
+
+
+def get_contiguous_gap_seconds(cfg: Dict[str, Any]) -> int:
+    pol = (cfg or {}).get("policy", {}) or {}
+    try:
+        mins = int(pol.get("contiguous_gap_minutes", 5))
+    except (TypeError, ValueError):
+        mins = 5
+    return max(0, mins) * 60
+
+
+def get_telemetry_config(cfg: Dict[str, Any]) -> Dict[str, int]:
+    pol = (cfg or {}).get("policy", {}) or {}
+    try:
+        active_interval = int(pol.get("telemetry_active_interval_seconds", 3))
+    except (TypeError, ValueError):
+        active_interval = 3
+    active_interval = max(2, min(30, active_interval))
+    try:
+        idle_interval = int(pol.get("telemetry_idle_interval_seconds", 15))
+    except (TypeError, ValueError):
+        idle_interval = 15
+    idle_interval = max(active_interval, min(60, idle_interval))
+    try:
+        active_window = int(pol.get("telemetry_active_window_seconds", 60))
+    except (TypeError, ValueError):
+        active_window = 60
+    active_window = max(15, min(600, active_window))
+    return {
+        "active_interval": active_interval,
+        "idle_interval": idle_interval,
+        "active_window": active_window,
+    }
+
+
+def get_admin_jupyter_idle_seconds(cfg: Dict[str, Any]) -> int:
+    pol = (cfg or {}).get("policy", {}) or {}
+    try:
+        mins = int(pol.get("admin_jupyter_idle_minutes", 360))
+    except (TypeError, ValueError):
+        mins = 360
+    return max(0, mins) * 60

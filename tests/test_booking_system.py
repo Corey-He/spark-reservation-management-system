@@ -265,6 +265,19 @@ class TestConfigAndStaticRegression(IsolatedEnvMixin, unittest.TestCase):
         self.assertNotIn("c.Authenticator.admin_users = _init_admins", jh_cfg)
         self.assertIn('UMask": "0077"', jh_cfg)
         self.assertIn("?mode=ro", jh_cfg)
+        self.assertIn("--MappingKernelManager.cull_idle_timeout=21600", jh_cfg)
+        self.assertIn("--MappingKernelManager.cull_busy=False", jh_cfg)
+
+        self.assertIn("spark_auto_clamped:", lua_txt)
+        self.assertIn("admin_comment", lua_txt)
+
+        lr_file = REPO_ROOT / "deploy" / "logrotate.d" / "spark-slurm"
+        self.assertTrue(lr_file.is_file())
+        self.assertIn("/var/log/slurm/slurmctld.log", lr_file.read_text(encoding="utf-8"))
+        self.assertIn("HAS_DISTRO_SLURM_LR", install_sh)
+        self.assertIn("logrotate.d", install_sh)
+        self.assertIn("prune_old_checkpoints", cp_sh)
+        self.assertIn("SPARK_BOOKING_MAX_CHECKPOINTS", cp_sh)
 
         css_txt = (REPO_ROOT / "static" / "style.css").read_text(encoding="utf-8")
         self.assertIn("--ws-ink-3:", css_txt)
@@ -667,6 +680,145 @@ class TestSysops(IsolatedEnvMixin, unittest.TestCase):
         self.assertTrue(any(c.args[0] == fake_home and c.args[1:] == (1020, 1020) for c in mock_chown.call_args_list))
         self.assertTrue(any(c.args == (fake_home, 0o700) for c in mock_chmod.call_args_list))
 
+    def test_hard_reclaim_holds_gpu_lock_across_acl_and_nvidia_smi(self):
+        events = []
+
+        class _TrackingLock:
+            def __enter__(self):
+                events.append("lock_enter")
+                return self
+
+            def __exit__(self, *args):
+                events.append("lock_exit")
+                return False
+
+        def fake_acl(user):
+            events.append(f"acl:{user}")
+            return True, "ok"
+
+        def fake_find_pids(uid):
+            events.append("find_gpu_pids")
+            return {2222}
+
+        def fake_term(pids, wait_seconds=10.0, expected_uid=None):
+            events.append("terminate_pids")
+            return [2222], []
+
+        with mock.patch.object(sysops_mod, "notify_user_ttys", return_value=0), \
+             mock.patch.object(sysops_mod, "sync_slurm_partition", return_value=(True, "ok")), \
+             mock.patch.object(sysops_mod, "cancel_slurm_user_jobs", return_value={"cancelled": [], "remaining": 0}), \
+             mock.patch.object(sysops_mod, "apply_gpu_acls", side_effect=fake_acl), \
+             mock.patch.object(sysops_mod, "_find_user_gpu_pids", side_effect=fake_find_pids), \
+             mock.patch.object(sysops_mod, "_terminate_pids", side_effect=fake_term), \
+             mock.patch.object(sysops_mod, "apply_slice_limits", return_value=(True, "ok")), \
+             mock.patch.object(sysops_mod, "get_user_pids", return_value=[]):
+            res = sysops_mod.hard_reclaim_user(
+                username="alice",
+                uid=1001,
+                is_admin=False,
+                unbooked_quota={"cpu_quota": "100%", "cpu_weight": 30, "memory_high": "900M", "memory_max": "1G", "memory_swap_max": "512M"},
+                next_active_username="bob",
+                reason="expired",
+                gpu_lock=_TrackingLock(),
+            )
+        self.assertTrue(res["acl_ok"])
+        self.assertEqual(
+            events,
+            ["lock_enter", "acl:bob", "find_gpu_pids", "acl:bob", "lock_exit", "terminate_pids"],
+        )
+
+    def test_extend_slurm_user_jobs_respects_clamped_tag_and_caps(self):
+        base = int(time.mktime((2026, 12, 29, 10, 0, 0, 0, 0, -1)))
+        prev_end = base + 3600 * 4     # 14:00 (240 min from start)
+        new_end = base + 3600 * 10     # 20:00 (600 min from start)
+        start_str = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(base))
+        prev_end_str = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(prev_end))
+        short_end_str = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(base + 3600))
+        updates = []
+
+        def fake_run(cmd, **kwargs):
+            if cmd[0] == "/usr/bin/squeue":
+                return subprocess.CompletedProcess(
+                    cmd, 0,
+                    "101|RUNNING\n102|RUNNING\n103|RUNNING\n104|RUNNING\n",
+                    "",
+                )
+            if cmd[:3] == ["/usr/bin/scontrol", "-o", "show"]:
+                jid = cmd[4]
+                if jid == "101":
+                    return subprocess.CompletedProcess(cmd, 0, f"JobId=101 TimeLimit=04:00:00 StartTime={start_str} EndTime={prev_end_str} AdminComment=spark_auto_clamped:INF\n", "")
+                if jid == "102":
+                    return subprocess.CompletedProcess(cmd, 0, f"JobId=102 TimeLimit=04:00:00 StartTime={start_str} EndTime={prev_end_str} AdminComment=spark_auto_clamped:360\n", "")
+                if jid == "103":
+                    return subprocess.CompletedProcess(cmd, 0, f"JobId=103 TimeLimit=04:00:00 StartTime={start_str} EndTime={prev_end_str} AdminComment=\n", "")
+                return subprocess.CompletedProcess(cmd, 0, f"JobId=104 TimeLimit=01:00:00 StartTime={start_str} EndTime={short_end_str} AdminComment=\n", "")
+            if cmd[:2] == ["/usr/bin/scontrol", "update"]:
+                updates.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch.object(sysops_mod, "slurm_available", return_value=True), \
+             mock.patch.object(sysops_mod, "_run", side_effect=fake_run):
+            res = sysops_mod.extend_slurm_user_jobs("alice", prev_end_ts=prev_end, new_end_ts=new_end, now=base + 60)
+
+        self.assertEqual(res["errors"], [])
+        self.assertEqual(
+            res["extended"],
+            [
+                {"job_id": "101", "old_limit_min": 240, "new_limit_min": 600},
+                {"job_id": "102", "old_limit_min": 240, "new_limit_min": 360},
+                {"job_id": "103", "old_limit_min": 240, "new_limit_min": 600},
+            ],
+        )
+        self.assertEqual(len(updates), 3)
+
+    def test_provision_user_conda_cleans_partial_env_and_recovers_stale_sentinel(self):
+        fake_home = self.tmp / "homes" / "alice"
+        envs_dir = fake_home / ".conda" / "envs"
+        default_env = envs_dir / "default"
+        sentinel = envs_dir / ".default.provisioning"
+        (default_env / "partial").mkdir(parents=True)
+        sentinel.write_text("100", encoding="utf-8")
+        old_t = time.time() - 600
+        os.utime(sentinel, (old_t, old_t))
+        self.fake_users = [_make_pw("alice", 1001, home=str(fake_home))]
+
+        with mock.patch.object(sysops_mod, "conda_provisioning_available", return_value=True):
+            self.assertTrue(sysops_mod.has_stale_conda_provisioning("alice", stale_seconds=300))
+
+        def fake_subproc_fail(cmd, **kwargs):
+            (default_env / "half").mkdir(parents=True, exist_ok=True)
+            return subprocess.CompletedProcess(cmd, 1, "", "boom")
+
+        with mock.patch.object(sysops_mod.os.path, "exists", return_value=True), \
+             mock.patch.object(sysops_mod.os.path, "isdir", return_value=True), \
+             mock.patch.object(sysops_mod.os, "chown"), \
+             mock.patch.object(sysops_mod, "_lchown_tree"), \
+             mock.patch.object(sysops_mod.subprocess, "run", side_effect=fake_subproc_fail):
+            ok_f, _ = sysops_mod.provision_user_conda("alice")
+        self.assertFalse(ok_f)
+        self.assertFalse(default_env.exists())
+        self.assertFalse(sentinel.exists())
+
+        def fake_subproc_ok(cmd, **kwargs):
+            if cmd[0] == sysops_mod.CONDA_BIN:
+                py_bin = default_env / "bin" / "python"
+                py_bin.parent.mkdir(parents=True, exist_ok=True)
+                py_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+                (default_env / "conda-meta").mkdir(parents=True, exist_ok=True)
+                (default_env / "conda-meta" / "history").write_text("", encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch.object(sysops_mod.os.path, "exists", return_value=True), \
+             mock.patch.object(sysops_mod.os.path, "isdir", return_value=True), \
+             mock.patch.object(sysops_mod.os, "chown"), \
+             mock.patch.object(sysops_mod, "_lchown_tree"), \
+             mock.patch.object(sysops_mod.subprocess, "run", side_effect=fake_subproc_ok):
+            ok_s, msg_s = sysops_mod.provision_user_conda("alice")
+        self.assertTrue(ok_s, msg_s)
+        self.assertTrue((default_env / ".spark_provisioned_ok").is_file())
+        self.assertFalse(sentinel.exists())
+
 
 class TestDingTalkNotifier(IsolatedEnvMixin, unittest.TestCase):
     def setUp(self):
@@ -932,6 +1084,508 @@ class TestEnforcerDaemon(IsolatedEnvMixin, unittest.TestCase):
             srow = conn.execute("SELECT first_seen_ts, warned_5h30m FROM unbooked_sessions WHERE username='bob'").fetchone()
         self.assertEqual((srow["first_seen_ts"], srow["warned_5h30m"]), (base, 0))
 
+    def _run_tick_capture(self, now_ts, gpu_info, sessions=None, pids_by_uid=None):
+        sessions = sessions or {}
+        pids_by_uid = pids_by_uid or {}
+        with mock.patch("enforcer.daemon.time.time", return_value=float(now_ts)), \
+             mock.patch("enforcer.daemon.get_gpu_status", return_value=gpu_info), \
+             mock.patch("enforcer.daemon.apply_gpu_acls", return_value=(True, "ok")) as mock_acl, \
+             mock.patch("enforcer.daemon.sync_slurm_partition", return_value=(True, "ok")), \
+             mock.patch("enforcer.daemon.apply_slice_limits", return_value=(True, "ok")) as mock_slice, \
+             mock.patch("enforcer.daemon.get_all_disk_quotas", return_value={"admin1": {"hard_kb": 100}, "alice": {"hard_kb": 100}, "bob": {"hard_kb": 100}}), \
+             mock.patch("enforcer.daemon.get_active_loginctl_users", return_value=sessions), \
+             mock.patch("enforcer.daemon.get_user_pids", side_effect=lambda u: pids_by_uid.get(u, [])), \
+             mock.patch("enforcer.daemon.ensure_slurm_account_user", return_value=(True, "ok")), \
+             mock.patch("enforcer.daemon.hard_reclaim_user", return_value={"gpu_termed": [], "gpu_killed": []}) as mock_reclaim, \
+             mock.patch("enforcer.daemon.evict_unbooked_user", return_value={"leftover_count": 0}) as mock_evict, \
+             mock.patch("enforcer.daemon.notify_user_ttys", return_value=0) as mock_tty, \
+             mock.patch("enforcer.daemon.write_slurm_active_env") as mock_env:
+            self.daemon.run_once()
+            return mock_acl, mock_slice, mock_reclaim, mock_evict, mock_tty, mock_env
+
+    def test_same_user_zero_gap_consecutive_booking_no_reclaim(self):
+        base = int(time.time())
+        r1_start, r1_end = base - 3600, base + 600
+        r2_start, r2_end = r1_end, r1_end + 3600
+        with db_mod.db_session(immediate=True) as conn:
+            cur1 = conn.execute(
+                """
+                INSERT INTO reservations
+                (username, start_ts, end_ts, purpose, status, requires_over48h, approved_by, created_at, updated_at)
+                VALUES ('alice', ?, ?, 'seg1', 'active', 0, 'auto', ?, ?)
+                """,
+                (r1_start, r1_end, r1_start, r1_start),
+            )
+            r1_id = cur1.lastrowid
+            cur2 = conn.execute(
+                """
+                INSERT INTO reservations
+                (username, start_ts, end_ts, purpose, status, requires_over48h, approved_by, created_at, updated_at)
+                VALUES ('alice', ?, ?, 'seg2', 'approved', 0, 'auto', ?, ?)
+                """,
+                (r2_start, r2_end, r1_start, r1_start),
+            )
+            r2_id = cur2.lastrowid
+
+        gpu_busy = {"available": True, "util_percent": 80, "compute_apps": [{"pid": 100, "uid": 1001, "username": "alice"}]}
+        self.daemon.last_active_user = "alice"
+        self.daemon.last_active_res_id = r1_id
+        self.daemon.last_poll_ts = base - 30
+
+        # 10 min before R1 ends: Slurm end aligned to R2 end, pre_end_remind suppressed
+        mock_acl, _, mock_reclaim, _, _, mock_env = self._run_tick_capture(base, gpu_busy)
+        self.assertEqual(mock_reclaim.call_count, 0)
+        self.assertEqual(mock_env.call_args.kwargs["active_username"], "alice")
+        self.assertEqual(mock_env.call_args.kwargs["active_end_ts"], r2_end)
+        self.assertEqual(mock_acl.call_args[0][0], "alice")
+        with db_mod.db_session() as conn:
+            w1 = conn.execute("SELECT warned_pre_end FROM reservations WHERE id=?", (r1_id,)).fetchone()["warned_pre_end"]
+            w2 = conn.execute("SELECT warned_pre_start FROM reservations WHERE id=?", (r2_id,)).fetchone()["warned_pre_start"]
+        self.assertEqual((w1, w2), (0, 0))
+
+        # Exactly at R1 end / R2 start: seamless transition, zero reclaim, booking_continued logged
+        self.daemon.last_poll_ts = r1_end - 30
+        mock_acl, mock_slice, mock_reclaim, _, _, mock_env = self._run_tick_capture(r1_end, gpu_busy)
+        self.assertEqual(mock_reclaim.call_count, 0)
+        self.assertEqual(mock_env.call_args.kwargs["active_username"], "alice")
+        self.assertEqual(mock_env.call_args.kwargs["active_end_ts"], r2_end)
+        self.assertEqual(mock_acl.call_args[0][0], "alice")
+        self.assertEqual(self.daemon.last_slice_applied.get(1001), "booked")
+        with db_mod.db_session() as conn:
+            s1 = conn.execute("SELECT status FROM reservations WHERE id=?", (r1_id,)).fetchone()["status"]
+            s2 = conn.execute("SELECT status FROM reservations WHERE id=?", (r2_id,)).fetchone()["status"]
+            cont_log = conn.execute(
+                "SELECT detail FROM audit_logs WHERE action='booking_continued' AND actor='enforcer' AND target='alice'"
+            ).fetchone()
+        self.assertEqual((s1, s2), ("completed", "active"))
+        self.assertIsNotNone(cont_log)
+        self.assertIn(f"res#{r1_id} -> res#{r2_id}", cont_log["detail"])
+
+        # 10 min before R2 ends: real pre_end_remind fires
+        self.daemon.last_poll_ts = r2_end - 630
+        self._run_tick_capture(r2_end - 600, gpu_busy)
+        with db_mod.db_session() as conn:
+            w2_end = conn.execute("SELECT warned_pre_end FROM reservations WHERE id=?", (r2_id,)).fetchone()["warned_pre_end"]
+        self.assertEqual(w2_end, 1)
+
+        # At R2 end: hard reclaim finally executes once
+        self.daemon.last_poll_ts = r2_end - 30
+        _, _, mock_reclaim, _, _, mock_env = self._run_tick_capture(r2_end, gpu_busy)
+        self.assertEqual(mock_reclaim.call_count, 1)
+        self.assertIsNone(mock_env.call_args.kwargs["active_username"])
+
+    def test_same_user_5min_gap_bridged_and_3seg_chain(self):
+        base = int(time.time())
+        r1_start, r1_end = base - 1800, base
+        r2_start, r2_end = r1_end + 300, r1_end + 3900      # exact 5 min (300s) gap
+        r3_start, r3_end = r2_end + 180, r2_end + 3780      # 3 min (180s) gap
+        with db_mod.db_session(immediate=True) as conn:
+            r1_id = conn.execute(
+                """
+                INSERT INTO reservations
+                (username, start_ts, end_ts, purpose, status, requires_over48h, approved_by, created_at, updated_at)
+                VALUES ('alice', ?, ?, 's1', 'active', 0, 'auto', ?, ?)
+                """,
+                (r1_start, r1_end, r1_start, r1_start),
+            ).lastrowid
+            r2_id = conn.execute(
+                """
+                INSERT INTO reservations
+                (username, start_ts, end_ts, purpose, status, requires_over48h, approved_by, created_at, updated_at)
+                VALUES ('alice', ?, ?, 's2', 'approved', 0, 'auto', ?, ?)
+                """,
+                (r2_start, r2_end, r1_start, r1_start),
+            ).lastrowid
+            r3_id = conn.execute(
+                """
+                INSERT INTO reservations
+                (username, start_ts, end_ts, purpose, status, requires_over48h, approved_by, created_at, updated_at)
+                VALUES ('alice', ?, ?, 's3', 'approved', 0, 'auto', ?, ?)
+                """,
+                (r3_start, r3_end, r1_start, r1_start),
+            ).lastrowid
+
+        gpu_busy = {"available": True, "util_percent": 75, "compute_apps": [{"pid": 111, "uid": 1001, "username": "alice"}]}
+        self.daemon.last_active_user = "alice"
+        self.daemon.last_active_res_id = r1_id
+        self.daemon.last_poll_ts = base - 30
+
+        # Enter gap (now == r1_end): bridged, NO reclaim, ACL/slice/Slurm preserved, excluded from unbooked_sessions
+        mock_acl, _, mock_reclaim, mock_evict, _, mock_env = self._run_tick_capture(
+            r1_end + 10,
+            gpu_busy,
+            sessions={"alice": [{"user": "alice", "state": "active"}]},
+        )
+        self.assertEqual(mock_reclaim.call_count, 0)
+        self.assertEqual(mock_evict.call_count, 0)
+        self.assertEqual(mock_acl.call_args[0][0], "alice")
+        self.assertEqual(mock_env.call_args.kwargs["active_username"], "alice")
+        self.assertEqual(mock_env.call_args.kwargs["active_end_ts"], r3_end)
+        self.assertEqual(self.daemon.last_slice_applied.get(1001), "booked")
+        status_json = json.loads((self.run_dir / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual(status_json["active_username"], "alice")
+        self.assertTrue(status_json["active_is_bridged"])
+        self.assertEqual(status_json["active_chain_end_ts"], r3_end)
+        with db_mod.db_session() as conn:
+            self.assertIsNone(
+                conn.execute("SELECT username FROM unbooked_sessions WHERE username='alice'").fetchone()
+            )
+
+        # Telemetry during gap marks alice as is_booked=True
+        usage = {
+            "alice": {"uid": 1001, "mem_gb": 4.0, "mem_max_gb": 100.0, "cpu_usage_ns": 1000, "tasks": 2, "channels": ["SSH"], "has_session": True},
+        }
+        with mock.patch("enforcer.daemon.get_gpu_status", return_value=gpu_busy), \
+             mock.patch("enforcer.daemon.apply_gpu_acls", return_value=(True, "ok")), \
+             mock.patch("enforcer.daemon.get_system_stats", return_value={"cpu_count": 20, "load1": 1.0, "mem_total_gb": 120.0, "mem_used_gb": 10.0}), \
+             mock.patch("enforcer.daemon.get_cpu_freq_ghz", return_value=2.0), \
+             mock.patch("enforcer.daemon.get_host_sensors", return_value={}), \
+             mock.patch("enforcer.daemon.read_proc_stat_totals", return_value=(100, 50)), \
+             mock.patch("enforcer.daemon.get_all_user_slice_usage", return_value=usage):
+            m_payload = self.daemon.collect_metrics_sample(now=r1_end + 60)
+        alice_live = next(u for u in m_payload["users_live"] if u["username"] == "alice")
+        self.assertTrue(alice_live["is_booked"])
+
+        # R2 activates seamlessly
+        self.daemon.last_poll_ts = r2_start - 30
+        _, _, mock_reclaim, _, _, mock_env = self._run_tick_capture(r2_start, gpu_busy)
+        self.assertEqual(mock_reclaim.call_count, 0)
+        self.assertEqual(mock_env.call_args.kwargs["active_end_ts"], r3_end)
+
+        # R2 -> R3 gap bridged, then R3 activates seamlessly
+        self.daemon.last_poll_ts = r2_end - 30
+        _, _, mock_reclaim, _, _, _ = self._run_tick_capture(r2_end + 30, gpu_busy)
+        self.assertEqual(mock_reclaim.call_count, 0)
+        self.daemon.last_poll_ts = r3_start - 30
+        _, _, mock_reclaim, _, _, _ = self._run_tick_capture(r3_start, gpu_busy)
+        self.assertEqual(mock_reclaim.call_count, 0)
+
+        # R3 ends -> finally reclaimed
+        self.daemon.last_poll_ts = r3_end - 30
+        _, _, mock_reclaim, _, _, _ = self._run_tick_capture(r3_end, gpu_busy)
+        self.assertEqual(mock_reclaim.call_count, 1)
+        with db_mod.db_session() as conn:
+            statuses = [
+                conn.execute("SELECT status FROM reservations WHERE id=?", (rid,)).fetchone()["status"]
+                for rid in (r1_id, r2_id, r3_id)
+            ]
+        self.assertEqual(statuses, ["completed", "completed", "completed"])
+
+    def test_gap_over_5min_triggers_reclaim(self):
+        base = int(time.time())
+        r1_start, r1_end = base - 1800, base + 600
+        r2_start, r2_end = r1_end + 301, r1_end + 3901  # 5 min 1 sec gap
+        with db_mod.db_session(immediate=True) as conn:
+            r1_id = conn.execute(
+                """
+                INSERT INTO reservations
+                (username, start_ts, end_ts, purpose, status, requires_over48h, approved_by, created_at, updated_at)
+                VALUES ('alice', ?, ?, 's1', 'active', 0, 'auto', ?, ?)
+                """,
+                (r1_start, r1_end, r1_start, r1_start),
+            ).lastrowid
+            conn.execute(
+                """
+                INSERT INTO reservations
+                (username, start_ts, end_ts, purpose, status, requires_over48h, approved_by, created_at, updated_at)
+                VALUES ('alice', ?, ?, 's2', 'approved', 0, 'auto', ?, ?)
+                """,
+                (r2_start, r2_end, r1_start, r1_start),
+            )
+        gpu_busy = {"available": True, "util_percent": 50, "compute_apps": [{"pid": 1, "uid": 1001, "username": "alice"}]}
+        self.daemon.last_active_user = "alice"
+        self.daemon.last_active_res_id = r1_id
+        self.daemon.last_poll_ts = base - 30
+        _, _, mock_reclaim, _, _, mock_env = self._run_tick_capture(base, gpu_busy)
+        self.assertEqual(mock_reclaim.call_count, 0)
+        self.assertEqual(mock_env.call_args.kwargs["active_end_ts"], r1_end)
+        with db_mod.db_session() as conn:
+            self.assertEqual(
+                conn.execute("SELECT warned_pre_end FROM reservations WHERE id=?", (r1_id,)).fetchone()["warned_pre_end"],
+                1,
+            )
+
+        self.daemon.last_poll_ts = r1_end - 30
+        _, _, mock_reclaim, _, _, mock_env = self._run_tick_capture(r1_end, gpu_busy)
+        self.assertEqual(mock_reclaim.call_count, 1)
+        self.assertIsNone(mock_env.call_args.kwargs["active_username"])
+
+    def test_different_user_and_intervening_user_stop_chain(self):
+        base = int(time.time())
+        r1_end = base + 100
+        with db_mod.db_session(immediate=True) as conn:
+            r1_id = conn.execute(
+                """
+                INSERT INTO reservations
+                (username, start_ts, end_ts, purpose, status, requires_over48h, approved_by, created_at, updated_at)
+                VALUES ('alice', ?, ?, 'a1', 'active', 0, 'auto', ?, ?)
+                """,
+                (base - 1800, r1_end, base - 1800, base - 1800),
+            ).lastrowid
+            # bob sits between alice and alice's second booking (within 5 min overall)
+            conn.execute(
+                """
+                INSERT INTO reservations
+                (username, start_ts, end_ts, purpose, status, requires_over48h, approved_by, created_at, updated_at)
+                VALUES ('bob', ?, ?, 'b1', 'approved', 0, 'auto', ?, ?)
+                """,
+                (r1_end, r1_end + 120, base - 1800, base - 1800),
+            )
+            conn.execute(
+                """
+                INSERT INTO reservations
+                (username, start_ts, end_ts, purpose, status, requires_over48h, approved_by, created_at, updated_at)
+                VALUES ('alice', ?, ?, 'a2', 'approved', 0, 'auto', ?, ?)
+                """,
+                (r1_end + 120, r1_end + 3720, base - 1800, base - 1800),
+            )
+            chain_end, nxt = db_mod.get_contiguous_chain_end_ts(conn, "alice", r1_end, max_gap_sec=300, exclude_id=r1_id)
+            self.assertEqual(chain_end, r1_end)
+            self.assertIsNone(nxt)
+
+        gpu_busy = {"available": True, "util_percent": 60, "compute_apps": [{"pid": 1, "uid": 1001, "username": "alice"}]}
+        self.daemon.last_active_user = "alice"
+        self.daemon.last_active_res_id = r1_id
+        self.daemon.last_poll_ts = r1_end - 30
+        _, _, mock_reclaim, _, _, mock_env = self._run_tick_capture(r1_end, gpu_busy)
+        self.assertEqual(mock_reclaim.call_count, 1)
+        self.assertEqual(mock_reclaim.call_args.kwargs["username"], "alice")
+        self.assertEqual(mock_reclaim.call_args.kwargs["next_active_username"], "bob")
+        self.assertEqual(mock_env.call_args.kwargs["active_username"], "bob")
+
+    def test_pending_next_and_cancellations_do_not_bridge(self):
+        base = int(time.time())
+        r1_end = base
+        # Case 1: unapproved pending_approval next booking does NOT bridge
+        with db_mod.db_session(immediate=True) as conn:
+            r1_id = conn.execute(
+                """
+                INSERT INTO reservations
+                (username, start_ts, end_ts, purpose, status, requires_over48h, approved_by, created_at, updated_at)
+                VALUES ('alice', ?, ?, 'a1', 'active', 0, 'auto', ?, ?)
+                """,
+                (base - 1800, r1_end, base - 1800, base - 1800),
+            ).lastrowid
+            conn.execute(
+                """
+                INSERT INTO reservations
+                (username, start_ts, end_ts, purpose, status, requires_over48h, approved_by, created_at, updated_at)
+                VALUES ('alice', ?, ?, 'a2-pend', 'pending_approval', 1, NULL, ?, ?)
+                """,
+                (r1_end, r1_end + 3600, base - 1800, base - 1800),
+            )
+        gpu_busy = {"available": True, "util_percent": 50, "compute_apps": []}
+        self.daemon.last_active_user = "alice"
+        self.daemon.last_active_res_id = r1_id
+        self.daemon.last_poll_ts = base - 30
+        _, _, mock_reclaim, _, _, _ = self._run_tick_capture(base, gpu_busy)
+        self.assertEqual(mock_reclaim.call_count, 1)
+
+        # Case 2: cancelling R2 during bridge gap triggers reclaim immediately
+        r3_end = base + 1000
+        with db_mod.db_session(immediate=True) as conn:
+            conn.execute("DELETE FROM reservations")
+            r3_id = conn.execute(
+                """
+                INSERT INTO reservations
+                (username, start_ts, end_ts, purpose, status, requires_over48h, approved_by, created_at, updated_at)
+                VALUES ('alice', ?, ?, 'r3', 'active', 0, 'auto', ?, ?)
+                """,
+                (base, r3_end, base, base),
+            ).lastrowid
+            r4_id = conn.execute(
+                """
+                INSERT INTO reservations
+                (username, start_ts, end_ts, purpose, status, requires_over48h, approved_by, created_at, updated_at)
+                VALUES ('alice', ?, ?, 'r4', 'approved', 0, 'auto', ?, ?)
+                """,
+                (r3_end + 240, r3_end + 3840, base, base),
+            ).lastrowid
+        self.daemon.last_active_user = "alice"
+        self.daemon.last_active_res_id = r3_id
+        self.daemon.last_poll_ts = r3_end - 10
+        _, _, mock_reclaim, _, _, _ = self._run_tick_capture(r3_end + 20, gpu_busy)
+        self.assertEqual(mock_reclaim.call_count, 0)
+        with db_mod.db_session(immediate=True) as conn:
+            conn.execute("UPDATE reservations SET status='cancelled' WHERE id=?", (r4_id,))
+        self.daemon.last_poll_ts = r3_end + 20
+        _, _, mock_reclaim, _, _, _ = self._run_tick_capture(r3_end + 50, gpu_busy)
+        self.assertEqual(mock_reclaim.call_count, 1)
+
+        # Case 3: manually cancelling R1 before R2 does NOT bridge R2
+        r5_end = base + 5000
+        with db_mod.db_session(immediate=True) as conn:
+            conn.execute("DELETE FROM reservations")
+            conn.execute(
+                """
+                INSERT INTO reservations
+                (username, start_ts, end_ts, purpose, status, requires_over48h, approved_by, created_at, updated_at)
+                VALUES ('alice', ?, ?, 'r5-cancel', 'cancelled', 0, 'auto', ?, ?)
+                """,
+                (base + 3000, r5_end, base, base),
+            )
+            conn.execute(
+                """
+                INSERT INTO reservations
+                (username, start_ts, end_ts, purpose, status, requires_over48h, approved_by, created_at, updated_at)
+                VALUES ('alice', ?, ?, 'r6', 'approved', 0, 'auto', ?, ?)
+                """,
+                (r5_end + 120, r5_end + 3720, base, base),
+            )
+        self.daemon.last_active_user = "alice"
+        self.daemon.last_active_res_id = None
+        self.daemon.last_poll_ts = r5_end
+        _, _, mock_reclaim, _, _, mock_env = self._run_tick_capture(r5_end + 30, gpu_busy)
+        self.assertEqual(mock_reclaim.call_count, 1)
+        self.assertIsNone(mock_env.call_args.kwargs["active_username"])
+
+    def test_idle_counter_carries_over_across_contiguous_chain(self):
+        base = int(time.time())
+        r1_end = base + 60
+        with db_mod.db_session(immediate=True) as conn:
+            r1_id = conn.execute(
+                """
+                INSERT INTO reservations
+                (username, start_ts, end_ts, purpose, status, requires_over48h, approved_by, idle_seconds, warned_5h, created_at, updated_at)
+                VALUES ('alice', ?, ?, 'i1', 'active', 0, 'auto', 19000, 1, ?, ?)
+                """,
+                (base - 20000, r1_end, base - 20000, base - 20000),
+            ).lastrowid
+            r2_id = conn.execute(
+                """
+                INSERT INTO reservations
+                (username, start_ts, end_ts, purpose, status, requires_over48h, approved_by, created_at, updated_at)
+                VALUES ('alice', ?, ?, 'i2', 'approved', 0, 'auto', ?, ?)
+                """,
+                (r1_end, r1_end + 7200, base - 20000, base - 20000),
+            ).lastrowid
+
+        gpu_idle = {"available": True, "util_percent": 0, "compute_apps": []}
+        self.daemon.last_active_user = "alice"
+        self.daemon.last_active_res_id = r1_id
+        self.daemon.last_poll_ts = r1_end - 30
+        _, _, mock_reclaim, _, _, _ = self._run_tick_capture(r1_end, gpu_idle)
+        self.assertEqual(mock_reclaim.call_count, 0)
+        with db_mod.db_session() as conn:
+            r2 = conn.execute("SELECT status, idle_seconds, warned_5h FROM reservations WHERE id=?", (r2_id,)).fetchone()
+        self.assertEqual((r2["status"], r2["idle_seconds"], r2["warned_5h"]), ("active", 19000, 1))
+
+        # Active GPU resets idle_seconds to 0
+        gpu_busy = {"available": True, "util_percent": 80, "compute_apps": [{"pid": 99, "uid": 1001, "username": "alice"}]}
+        self.daemon.last_poll_ts = r1_end
+        self._run_tick_capture(r1_end + 30, gpu_busy)
+        with db_mod.db_session() as conn:
+            r2_busy = conn.execute("SELECT idle_seconds, warned_5h FROM reservations WHERE id=?", (r2_id,)).fetchone()
+        self.assertEqual((r2_busy["idle_seconds"], r2_busy["warned_5h"]), (0, 0))
+
+    def test_enforcer_extends_slurm_jobs_when_chain_grows(self):
+        base = int(time.time())
+        r1_end = base + 3600
+        r2_end = r1_end + 7200
+        with db_mod.db_session(immediate=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO reservations
+                (username, start_ts, end_ts, purpose, status, requires_over48h, approved_by, created_at, updated_at)
+                VALUES ('alice', ?, ?, 's1', 'active', 0, 'auto', ?, ?)
+                """,
+                (base - 600, r1_end, base - 600, base - 600),
+            )
+            conn.execute(
+                """
+                INSERT INTO reservations
+                (username, start_ts, end_ts, purpose, status, requires_over48h, approved_by, created_at, updated_at)
+                VALUES ('alice', ?, ?, 's2', 'approved', 0, 'auto', ?, ?)
+                """,
+                (r1_end, r2_end, base, base),
+            )
+        self.daemon._last_slurm_chain = ("alice", r1_end)
+        self.daemon.last_active_user = "alice"
+        self.daemon.last_poll_ts = base - 30
+        with mock.patch("enforcer.daemon.extend_slurm_user_jobs", return_value={"extended": [{"job_id": "42", "old_limit_min": 60, "new_limit_min": 180}], "errors": []}) as mock_ext:
+            self._run_tick_capture(base, {"available": True, "util_percent": 50, "compute_apps": []})
+        mock_ext.assert_called_once_with("alice", prev_end_ts=r1_end, new_end_ts=r2_end, now=base)
+        with db_mod.db_session() as conn:
+            row = conn.execute("SELECT target, detail FROM audit_logs WHERE action='slurm_job_extended'").fetchone()
+        self.assertIsNotNone(row)
+        self.assertEqual(row["target"], "alice")
+        self.assertIn("42", row["detail"])
+
+    def test_admin_idle_jupyter_stopped_only_when_unbooked_and_idle(self):
+        base = int(time.time())
+        self.daemon._admin_jh_idle["admin1"] = (1000, 21580)
+        self.daemon.last_poll_ts = base - 30
+        # Active CPU burst resets idle timer -> NOT stopped
+        with mock.patch("enforcer.daemon.get_running_jupyter_units_cpu", return_value={"admin1": ("jupyter-admin1-singleuser.service", 5_000_000_000)}), \
+             mock.patch("enforcer.daemon.stop_user_jupyter_units", return_value=True) as mock_stop:
+            self._run_tick_capture(base, {"available": True, "util_percent": 0, "compute_apps": []})
+        self.assertEqual(mock_stop.call_count, 0)
+        self.assertEqual(self.daemon._admin_jh_idle["admin1"][1], 0)
+
+        # Idle past 6h while unbooked -> stopped & audited
+        self.daemon._admin_jh_idle["admin1"] = (5_000_000_000, 21580)
+        self.daemon.last_poll_ts = base
+        with mock.patch("enforcer.daemon.get_running_jupyter_units_cpu", return_value={"admin1": ("jupyter-admin1-singleuser.service", 5_010_000_000)}), \
+             mock.patch("enforcer.daemon.stop_user_jupyter_units", return_value=True) as mock_stop:
+            self._run_tick_capture(base + 30, {"available": True, "util_percent": 0, "compute_apps": []})
+        mock_stop.assert_called_once_with("admin1", 1000)
+        with db_mod.db_session() as conn:
+            self.assertIsNotNone(
+                conn.execute("SELECT id FROM audit_logs WHERE action='admin_jupyter_idle_stopped' AND target='admin1'").fetchone()
+            )
+
+        # While admin is actively booked -> never stopped
+        with db_mod.db_session(immediate=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO reservations
+                (username, start_ts, end_ts, purpose, status, requires_over48h, approved_by, created_at, updated_at)
+                VALUES ('admin1', ?, ?, 'adm', 'active', 0, 'auto', ?, ?)
+                """,
+                (base, base + 3600, base, base),
+            )
+        self.daemon._admin_jh_idle["admin1"] = (1000, 21590)
+        self.daemon.last_poll_ts = base + 30
+        with mock.patch("enforcer.daemon.get_running_jupyter_units_cpu", return_value={"admin1": ("jupyter-admin1-singleuser.service", 1000)}), \
+             mock.patch("enforcer.daemon.stop_user_jupyter_units", return_value=True) as mock_stop:
+            self._run_tick_capture(base + 60, {"available": True, "util_percent": 0, "compute_apps": []})
+        self.assertEqual(mock_stop.call_count, 0)
+
+    def test_telemetry_reuses_loginctl_and_adapts_sampling_interval(self):
+        base = int(time.time())
+        gpu_sample = {"available": True, "name": "NVIDIA GB10", "util_percent": 10, "mem_util_percent": 5, "temp_c": 40, "power_w": 6.0, "clock_mhz": 500, "compute_apps": []}
+        touch_path = self.run_dir / "metrics.touch"
+        if touch_path.exists():
+            touch_path.unlink()
+        sessions = {"admin1": [{"user": "admin1", "seat": "seat0", "state": "active"}]}
+
+        with mock.patch("enforcer.daemon.get_active_loginctl_users", return_value=sessions) as mock_lc, \
+             mock.patch("enforcer.daemon.get_gpu_status", return_value=gpu_sample), \
+             mock.patch("enforcer.daemon.apply_gpu_acls", return_value=(True, "ok")) as mock_acl, \
+             mock.patch("enforcer.daemon.get_system_stats", return_value={"cpu_count": 20, "load1": 0.5, "mem_total_gb": 120.0, "mem_used_gb": 10.0}), \
+             mock.patch("enforcer.daemon.get_cpu_freq_ghz", return_value=2.0), \
+             mock.patch("enforcer.daemon.get_host_sensors", return_value={}), \
+             mock.patch("enforcer.daemon.read_proc_stat_totals", return_value=(100, 90)), \
+             mock.patch("enforcer.daemon.get_all_user_slice_usage", return_value={}) as mock_usage:
+            idle_payload = self.daemon.collect_metrics_sample(now=base)
+        self.assertEqual(mock_lc.call_count, 1)
+        self.assertEqual(mock_acl.call_args.kwargs["gui_users"], {"admin1"})
+        self.assertEqual(mock_usage.call_args.kwargs["sessions_by_user"], sessions)
+        self.assertEqual(idle_payload["interval_seconds"], 15)
+
+        touch_path.write_text("", encoding="utf-8")
+        os.utime(touch_path, (base, base))
+        with mock.patch("enforcer.daemon.get_active_loginctl_users", return_value=sessions), \
+             mock.patch("enforcer.daemon.get_gpu_status", return_value=gpu_sample), \
+             mock.patch("enforcer.daemon.apply_gpu_acls", return_value=(True, "ok")), \
+             mock.patch("enforcer.daemon.get_system_stats", return_value={"cpu_count": 20, "load1": 0.5, "mem_total_gb": 120.0, "mem_used_gb": 10.0}), \
+             mock.patch("enforcer.daemon.get_cpu_freq_ghz", return_value=2.0), \
+             mock.patch("enforcer.daemon.get_host_sensors", return_value={}), \
+             mock.patch("enforcer.daemon.read_proc_stat_totals", return_value=(120, 100)), \
+             mock.patch("enforcer.daemon.get_all_user_slice_usage", return_value={}):
+            active_payload = self.daemon.collect_metrics_sample(now=base + 5)
+        self.assertEqual(active_payload["interval_seconds"], 3)
+
 
 @unittest.skipUnless(HAS_WEB, "fastapi/uvicorn not installed in this Python environment")
 class TestWebAPI(IsolatedEnvMixin, unittest.TestCase):
@@ -1048,7 +1702,6 @@ class TestWebAPI(IsolatedEnvMixin, unittest.TestCase):
 
         with mock.patch.object(self.app_main, "trigger_enforcer_sync", return_value=True), \
              mock.patch.object(self.app_main, "set_user_locked", return_value=(True, "ok")), \
-             mock.patch.object(self.app_main, "get_gpu_status", return_value={"available": True, "name": "GB10", "util_percent": 0, "compute_apps": []}), \
              mock.patch.object(self.app_main, "get_all_disk_quotas", return_value={}), \
              mock.patch.object(self.app_main, "get_slurm_queue", return_value=[]):
             # Immediate 2h booking succeeds as active
@@ -1106,34 +1759,41 @@ class TestWebAPI(IsolatedEnvMixin, unittest.TestCase):
             self.assertEqual(st, 200)
             self.assertIsNone(ov["active_reservation"])
 
-    def test_cached_gpu_status_prefers_fresh_snapshot_and_falls_back(self):
+    def test_overview_uses_readonly_gpu_snapshot_never_nvidia_smi(self):
+        alice_cookie = self._login("alice")
         cached_gpu = {"available": True, "name": "Cached GB10", "util_percent": 42, "compute_apps": []}
         status_path = self.run_dir / "status.json"
         status_path.write_text(
             json.dumps({"updated_at": int(time.time()), "gpu": cached_gpu}),
             encoding="utf-8",
         )
-        with mock.patch.object(self.app_main, "get_gpu_status", side_effect=AssertionError("should not call nvidia-smi")):
-            got = self.app_main._get_cached_gpu_status()
-        self.assertEqual(got, cached_gpu)
+        with mock.patch.object(sysops_mod, "get_gpu_status", side_effect=AssertionError("web must never call nvidia-smi")), \
+             mock.patch.object(self.app_main, "get_all_disk_quotas", return_value={}), \
+             mock.patch.object(self.app_main, "get_slurm_queue", return_value=[]):
+            st, ov, _ = self._req("GET", "/api/overview", cookie=alice_cookie)
+        self.assertEqual(st, 200)
+        self.assertEqual(ov["gpu"], cached_gpu)
 
-        # Stale snapshot -> fallback to get_gpu_status()
+        # Stale snapshot -> safe degraded snapshot without calling nvidia-smi
         status_path.write_text(
             json.dumps({"updated_at": int(time.time()) - 300, "gpu": cached_gpu}),
             encoding="utf-8",
         )
-        live_gpu = {"available": True, "name": "Live GB10", "util_percent": 5, "compute_apps": []}
-        with mock.patch.object(self.app_main, "get_gpu_status", return_value=live_gpu) as mock_gpu:
-            got_stale = self.app_main._get_cached_gpu_status()
-        self.assertEqual(got_stale, live_gpu)
-        self.assertEqual(mock_gpu.call_count, 1)
+        with mock.patch.object(sysops_mod, "get_gpu_status", side_effect=AssertionError("web must never call nvidia-smi")), \
+             mock.patch.object(self.app_main, "get_all_disk_quotas", return_value={}), \
+             mock.patch.object(self.app_main, "get_slurm_queue", return_value=[]):
+            st, ov_stale, _ = self._req("GET", "/api/overview", cookie=alice_cookie)
+        self.assertEqual(st, 200)
+        self.assertFalse(ov_stale["gpu"]["available"])
 
-        # Missing snapshot -> fallback to get_gpu_status()
+        # Missing snapshot -> safe degraded snapshot without calling nvidia-smi
         status_path.unlink()
-        with mock.patch.object(self.app_main, "get_gpu_status", return_value=live_gpu) as mock_gpu:
-            got_missing = self.app_main._get_cached_gpu_status()
-        self.assertEqual(got_missing, live_gpu)
-        self.assertEqual(mock_gpu.call_count, 1)
+        with mock.patch.object(sysops_mod, "get_gpu_status", side_effect=AssertionError("web must never call nvidia-smi")), \
+             mock.patch.object(self.app_main, "get_all_disk_quotas", return_value={}), \
+             mock.patch.object(self.app_main, "get_slurm_queue", return_value=[]):
+            st, ov_miss, _ = self._req("GET", "/api/overview", cookie=alice_cookie)
+        self.assertEqual(st, 200)
+        self.assertFalse(ov_miss["gpu"]["available"])
 
     def test_metrics_endpoint_role_isolation_and_history_filter(self):
         now = int(time.time())
@@ -1163,6 +1823,7 @@ class TestWebAPI(IsolatedEnvMixin, unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertEqual(len(data_user["history"]), 2)
         self.assertNotIn("users_live", data_user)
+        self.assertTrue((self.run_dir / "metrics.touch").exists())
 
         st, data_admin, _ = self._req("GET", "/api/metrics?minutes=5", cookie=admin_cookie)
         self.assertEqual(st, 200)
@@ -1287,7 +1948,6 @@ class TestWebAPI(IsolatedEnvMixin, unittest.TestCase):
 
         now = int(time.time())
         with mock.patch.object(self.app_main, "trigger_enforcer_sync", return_value=True), \
-             mock.patch.object(self.app_main, "get_gpu_status", return_value={"available": True, "name": "GB10", "util_percent": 0, "compute_apps": []}), \
              mock.patch.object(self.app_main, "get_all_disk_quotas", return_value={}), \
              mock.patch.object(self.app_main, "get_slurm_queue", return_value=[]):
             st, _, _ = self._req("POST", "/api/reservations", {"start_ts": now, "end_ts": now + 7200, "purpose": "nick-test"}, alice_cookie)
@@ -1444,6 +2104,60 @@ class TestWebAPI(IsolatedEnvMixin, unittest.TestCase):
         self.assertEqual(st, 401)
         st, _, _ = self._req("GET", "/api/me", cookie=f"{new_cookie}; {old_cookie}")
         self.assertEqual(st, 200)
+
+    def test_public_info_and_overview_expose_contiguous_chain_and_bridge(self):
+        alice_cookie = self._login("alice")
+        st, info, _ = self._req("GET", "/api/public-info")
+        self.assertEqual(st, 200)
+        self.assertEqual(info["policy"]["contiguous_gap_minutes"], 5)
+
+        now = int(time.time())
+        r1_end = now + 1800
+        r2_start, r2_end = r1_end + 180, r1_end + 3780  # 3 min gap
+        with db_mod.db_session(immediate=True) as conn:
+            r1_id = conn.execute(
+                """
+                INSERT INTO reservations
+                (username, start_ts, end_ts, purpose, status, requires_over48h, approved_by, created_at, updated_at)
+                VALUES ('alice', ?, ?, 'c1', 'active', 0, 'auto', ?, ?)
+                """,
+                (now - 600, r1_end, now - 600, now - 600),
+            ).lastrowid
+            conn.execute(
+                """
+                INSERT INTO reservations
+                (username, start_ts, end_ts, purpose, status, requires_over48h, approved_by, created_at, updated_at)
+                VALUES ('alice', ?, ?, 'c2', 'approved', 0, 'auto', ?, ?)
+                """,
+                (r2_start, r2_end, now - 600, now - 600),
+            )
+
+        with mock.patch.object(self.app_main, "get_all_disk_quotas", return_value={}), \
+             mock.patch.object(self.app_main, "get_slurm_queue", return_value=[]):
+            st, ov1, _ = self._req("GET", "/api/overview", cookie=alice_cookie)
+            self.assertEqual(st, 200)
+            self.assertEqual(ov1["policy"]["contiguous_gap_minutes"], 5)
+            self.assertEqual(ov1["active_reservation"]["chain_end_ts"], r2_end)
+            self.assertFalse(ov1["active_reservation"]["is_bridged"])
+            self.assertTrue(ov1["me"]["is_currently_booked"])
+
+            # Simulate being inside the 3-min gap after R1 completed
+            with db_mod.db_session(immediate=True) as conn:
+                conn.execute(
+                    "UPDATE reservations SET status='completed', start_ts=?, end_ts=? WHERE id=?",
+                    (now - 3600, now - 60, r1_id),
+                )
+                conn.execute(
+                    "UPDATE reservations SET start_ts=?, end_ts=? WHERE purpose='c2'",
+                    (now + 120, now + 3720),
+                )
+            st, ov2, _ = self._req("GET", "/api/overview", cookie=alice_cookie)
+            self.assertEqual(st, 200)
+            self.assertIsNotNone(ov2["active_reservation"])
+            self.assertTrue(ov2["active_reservation"]["is_bridged"])
+            self.assertEqual(ov2["active_reservation"]["username"], "alice")
+            self.assertEqual(ov2["active_reservation"]["chain_end_ts"], now + 3720)
+            self.assertTrue(ov2["me"]["is_currently_booked"])
 
 
 if __name__ == "__main__":

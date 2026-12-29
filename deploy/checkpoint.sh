@@ -2,15 +2,45 @@
 # spark-booking checkpoint creator
 # Usage: sudo bash deploy/checkpoint.sh create <label>
 #        sudo bash deploy/checkpoint.sh list
+#        sudo bash deploy/checkpoint.sh prune [keep_count]
 set -euo pipefail
 
 BACKUP_ROOT="${SPARK_BOOKING_BACKUP_ROOT:-/var/backups/spark-booking/checkpoints}"
+MAX_CHECKPOINTS="${SPARK_BOOKING_MAX_CHECKPOINTS:-30}"
 
 usage() {
   echo "用法：" >&2
   echo "  sudo bash $0 create <label>" >&2
   echo "  sudo bash $0 list" >&2
+  echo "  sudo bash $0 prune [keep_count]" >&2
   exit 1
+}
+
+prune_old_checkpoints() {
+  local keep="${1:-30}"
+  local protect_id="${2:-}"
+  if ! [[ "${keep}" =~ ^[0-9]+$ ]] || [ "${keep}" -le 0 ]; then
+    return 0
+  fi
+  [ ! -d "${BACKUP_ROOT}" ] && return 0
+  mapfile -t all_dirs < <(find "${BACKUP_ROOT}" -mindepth 1 -maxdepth 1 -type d | sort)
+  local total="${#all_dirs[@]}"
+  if [ "${total}" -le "${keep}" ]; then
+    return 0
+  fi
+  local drop_count=$((total - keep))
+  local removed=0
+  for d in "${all_dirs[@]}"; do
+    [ "${removed}" -ge "${drop_count}" ] && break
+    local base
+    base="$(basename "${d}")"
+    if [ -n "${protect_id}" ] && [ "${base}" = "${protect_id}" ]; then
+      continue
+    fi
+    rm -rf "${d}"
+    echo "[checkpoint] pruned old checkpoint: ${base}" >&2
+    removed=$((removed + 1))
+  done
 }
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -111,6 +141,7 @@ PYEOF
       "etc/udev/rules.d/99-spark-gpu-booking.rules"
       "etc/modprobe.d/zz-spark-gpu-permissions.conf"
       "etc/gdm3/PostLogin/Default"
+      "etc/logrotate.d/spark-slurm"
       "etc/systemd/system/spark-booking-enforcer.service"
       "etc/systemd/system/spark-booking-web.service"
       "etc/systemd/system/jupyterhub.service"
@@ -199,7 +230,16 @@ with open(os.path.join(cp_dir, "manifest.json"), "w", encoding="utf-8") as f:
 PYEOF
     chmod 0600 "${CP_DIR}/manifest.json"
     chmod -R go-rwx "${CP_DIR}"
+    prune_old_checkpoints "${MAX_CHECKPOINTS}" "${CP_ID}"
     echo "${CP_ID}"
+    ;;
+  prune)
+    KEEP="${2:-${MAX_CHECKPOINTS}}"
+    if ! [[ "${KEEP}" =~ ^[0-9]+$ ]] || [ "${KEEP}" -le 0 ]; then
+      echo "keep_count 必须为正整数: ${KEEP}" >&2
+      exit 1
+    fi
+    prune_old_checkpoints "${KEEP}" ""
     ;;
   *)
     usage

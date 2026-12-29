@@ -58,7 +58,12 @@ function slurm_job_submit(job_desc, part_list, submit_uid)
     -- Clamp job walltime to remaining reservation duration
     local tl = job_desc.time_limit
     if tl == nil or tl == 0 or tl == slurm.NO_VAL or tl == slurm.INFINITE or tl > rem_min then
+        local orig_tag = "INF"
+        if tl ~= nil and tl ~= 0 and tl ~= slurm.NO_VAL and tl ~= slurm.INFINITE then
+            orig_tag = tostring(math.floor(tl))
+        end
         job_desc.time_limit = rem_min
+        job_desc.admin_comment = "spark_auto_clamped:" .. orig_tag
         slurm.log_user(
             "spark-booking: 已将作业最大运行时长自动对齐到当前预约剩余时间（%d 分钟）。",
             rem_min
@@ -82,12 +87,21 @@ function slurm_job_modify(job_desc, job_rec, part_list, modify_uid)
     end
     local rem_min = math.max(1, math.floor((st.active_end_ts - now) / 60))
     local tl = job_desc.time_limit
-    if tl ~= nil and tl ~= slurm.NO_VAL and (tl == 0 or tl == slurm.INFINITE or tl > rem_min) then
-        job_desc.time_limit = rem_min
-        slurm.log_user(
-            "spark-booking: 已将修改后的作业最大运行时长限制为剩余预约时间（%d 分钟）。",
-            rem_min
-        )
+    if tl ~= nil and tl ~= slurm.NO_VAL then
+        if tl == 0 or tl == slurm.INFINITE or tl > rem_min then
+            local orig_tag = "INF"
+            if tl ~= 0 and tl ~= slurm.INFINITE then
+                orig_tag = tostring(math.floor(tl))
+            end
+            job_desc.time_limit = rem_min
+            job_desc.admin_comment = "spark_auto_clamped:" .. orig_tag
+            slurm.log_user(
+                "spark-booking: 已将修改后的作业最大运行时长限制为剩余预约时间（%d 分钟）。",
+                rem_min
+            )
+        else
+            job_desc.admin_comment = ""
+        end
     end
     return slurm.SUCCESS
 end

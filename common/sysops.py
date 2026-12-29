@@ -5,9 +5,11 @@ import json
 import os
 import pwd
 import re
+import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -245,6 +247,31 @@ def _lchown_tree(root_path: Path, uid: int, gid: int) -> None:
                 pass
 
 
+def _is_conda_env_complete(env_dir: Path, sentinel_path: Path) -> bool:
+    if sentinel_path.exists():
+        return False
+    if (env_dir / ".spark_provisioned_ok").is_file():
+        return True
+    return (env_dir / "bin" / "python").is_file() and (env_dir / "conda-meta" / "history").is_file()
+
+
+def has_stale_conda_provisioning(username: str, stale_seconds: int = 300) -> bool:
+    """Return True if a previous async Conda clone was interrupted and left its sentinel behind."""
+    if not conda_provisioning_available() or not validate_username(username):
+        return False
+    try:
+        entry = pwd.getpwnam(username)
+    except KeyError:
+        return False
+    sentinel = Path(entry.pw_dir) / ".conda" / "envs" / ".default.provisioning"
+    try:
+        if not sentinel.exists():
+            return False
+        return (time.time() - sentinel.stat().st_mtime) >= max(0, int(stale_seconds))
+    except OSError:
+        return False
+
+
 def provision_user_conda(username: str) -> Tuple[bool, str]:
     """Create isolated per-user .condarc, personal default Conda env (--copy), kernel, and .bashrc hook."""
     if not os.path.exists(CONDA_BIN) or not os.path.isdir(CONDA_USER_TEMPLATE):
@@ -260,6 +287,8 @@ def provision_user_conda(username: str) -> Tuple[bool, str]:
     envs_dir = conda_dir / "envs"
     pkgs_dir = conda_dir / "pkgs"
     default_env = envs_dir / "default"
+    sentinel = envs_dir / ".default.provisioning"
+    ok_marker = default_env / ".spark_provisioned_ok"
     condarc = home / ".condarc"
 
     envs_dir.mkdir(parents=True, exist_ok=True)
@@ -284,7 +313,11 @@ def provision_user_conda(username: str) -> Tuple[bool, str]:
     os.chown(condarc, uid, gid)
     os.chmod(condarc, 0o600)
 
+    if default_env.exists() and not _is_conda_env_complete(default_env, sentinel):
+        shutil.rmtree(default_env, ignore_errors=True)
+
     if not default_env.exists():
+        sentinel.write_text(str(int(time.time())), encoding="utf-8")
         env_clone = os.environ.copy()
         env_clone["HOME"] = str(home)
         env_clone["CONDA_ENVS_PATH"] = f"{envs_dir}:/opt/conda/envs"
@@ -304,9 +337,32 @@ def provision_user_conda(username: str) -> Tuple[bool, str]:
                 check=False,
             )
         except (subprocess.TimeoutExpired, OSError) as e:
+            shutil.rmtree(default_env, ignore_errors=True)
+            try:
+                sentinel.unlink(missing_ok=True)
+            except OSError:
+                pass
             return False, f"conda clone error: {e}"
-        if res.returncode != 0:
+        if res.returncode != 0 or not (default_env / "bin" / "python").is_file():
+            shutil.rmtree(default_env, ignore_errors=True)
+            try:
+                sentinel.unlink(missing_ok=True)
+            except OSError:
+                pass
             return False, res.stderr.strip() or res.stdout.strip() or "conda clone failed"
+        try:
+            ok_marker.write_text(str(int(time.time())), encoding="utf-8")
+        except OSError:
+            pass
+        try:
+            sentinel.unlink(missing_ok=True)
+        except OSError:
+            pass
+    elif sentinel.exists():
+        try:
+            sentinel.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     _lchown_tree(conda_dir, uid, gid)
     os.chmod(conda_dir, 0o700)
@@ -616,6 +672,16 @@ def get_slice_statuses_batch(uids: List[int]) -> Dict[int, Dict[str, str]]:
     return out
 
 
+def seat0_gui_users_from_sessions(sessions_by_user: Dict[str, List[Dict[str, Any]]]) -> Set[str]:
+    gui_users: Set[str] = set()
+    for uname, sess_list in (sessions_by_user or {}).items():
+        if uname == "gdm":
+            continue
+        if any(s.get("seat") == "seat0" and s.get("state") in ("active", "online") for s in sess_list):
+            gui_users.add(uname)
+    return gui_users
+
+
 def get_seat0_gui_users() -> Set[str]:
     gui_users: Set[str] = set()
     res = _run(["/usr/bin/loginctl", "list-sessions", "-o", "json"], c_locale=True)
@@ -730,13 +796,17 @@ def _get_normalized_acl_entries(dev: str) -> Optional[Set[str]]:
     return lines
 
 
-def apply_gpu_acls(active_username: Optional[str]) -> Tuple[bool, str]:
+def apply_gpu_acls(
+    active_username: Optional[str],
+    gui_users: Optional[Set[str]] = None,
+) -> Tuple[bool, str]:
     """Atomically reconcile /dev/nvidia* ownership and POSIX ACLs strictly by role."""
     existing_devs = [d for d in GPU_ALL_DEVS if os.path.exists(d)]
     if not existing_devs:
         return True, "no nvidia devices"
 
-    gui_users = get_seat0_gui_users()
+    if gui_users is None:
+        gui_users = get_seat0_gui_users()
     service_users = [u for u in ("nvidia-persistenced", "gdm") if user_exists(u)]
     errors: List[str] = []
 
@@ -1098,7 +1168,10 @@ def _get_running_jupyter_users() -> Set[str]:
     return users
 
 
-def get_all_user_slice_usage(users: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+def get_all_user_slice_usage(
+    users: List[Dict[str, Any]],
+    sessions_by_user: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+) -> Dict[str, Dict[str, Any]]:
     """Batch-read systemd user-<uid>.slice usage plus login/JupyterHub channels."""
     if not users:
         return {}
@@ -1133,7 +1206,8 @@ def get_all_user_slice_usage(users: List[Dict[str, Any]]) -> Dict[str, Dict[str,
         if cur.get("Id"):
             slice_map[cur["Id"]] = cur
 
-    sessions_by_user = get_active_loginctl_users()
+    if sessions_by_user is None:
+        sessions_by_user = get_active_loginctl_users()
     jh_users = _get_running_jupyter_users()
     out: Dict[str, Dict[str, Any]] = {}
 
@@ -1516,6 +1590,118 @@ def cancel_slurm_user_jobs(username: str, wait_seconds: float = 10.0) -> Dict[st
     return {"cancelled": jobs, "remaining": rem}
 
 
+def _parse_slurm_timelimit_minutes(raw: str) -> Optional[int]:
+    """Parse Slurm TimeLimit string to integer minutes, returning None for UNLIMITED/INFINITE."""
+    s = (raw or "").strip().upper()
+    if not s or s in ("UNLIMITED", "INFINITE", "N/A", "UNKNOWN"):
+        return None
+    days = 0
+    if "-" in s:
+        d_part, s = s.split("-", 1)
+        if not d_part.isdigit():
+            return None
+        days = int(d_part)
+    parts = s.split(":")
+    try:
+        if len(parts) == 3:
+            h, m, sec = int(parts[0]), int(parts[1]), int(parts[2])
+            return days * 1440 + h * 60 + m + (1 if sec >= 30 else 0)
+        if len(parts) == 2:
+            m, sec = int(parts[0]), int(parts[1])
+            return days * 1440 + m + (1 if sec >= 30 else 0)
+        if len(parts) == 1 and parts[0].isdigit():
+            return days * 1440 + int(parts[0])
+    except ValueError:
+        return None
+    return None
+
+
+def _parse_slurm_timestamp(raw: str) -> Optional[int]:
+    s = (raw or "").strip()
+    if not s or s.upper() in ("UNKNOWN", "N/A", "NONE"):
+        return None
+    try:
+        st = time.strptime(s, "%Y-%m-%dT%H:%M:%S")
+        return int(time.mktime(st))
+    except ValueError:
+        return None
+
+
+def extend_slurm_user_jobs(
+    username: str,
+    prev_end_ts: int,
+    new_end_ts: int,
+    now: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Extend walltime of auto-clamped Slurm jobs belonging to username when their booking chain extends."""
+    if not slurm_available() or int(new_end_ts) <= int(prev_end_ts):
+        return {"extended": [], "errors": []}
+    ts = int(time.time()) if now is None else int(now)
+    q_res = _run(["/usr/bin/squeue", "-h", "-u", username, "-o", "%i|%T"], c_locale=True)
+    if q_res.returncode != 0 or not q_res.stdout.strip():
+        return {"extended": [], "errors": []}
+
+    extended: List[Dict[str, Any]] = []
+    errors: List[str] = []
+    for line in q_res.stdout.splitlines():
+        parts = line.strip().split("|")
+        if len(parts) < 2:
+            continue
+        job_id, state = parts[0].strip(), parts[1].strip().upper()
+        if not job_id.isdigit() or state not in ("RUNNING", "PENDING", "CONFIGURING"):
+            continue
+        sc = _run(["/usr/bin/scontrol", "-o", "show", "job", job_id], c_locale=True)
+        if sc.returncode != 0 or not sc.stdout.strip():
+            continue
+        raw_line = sc.stdout.strip()
+        m_tl = re.search(r"\bTimeLimit=(\S+)", raw_line)
+        m_st = re.search(r"\bStartTime=(\S+)", raw_line)
+        m_et = re.search(r"\bEndTime=(\S+)", raw_line)
+        m_ac = re.search(r"AdminComment=(.*?)(?=\s+[A-Za-z0-9_]+=|$)", raw_line)
+        admin_comment = (m_ac.group(1).strip() if m_ac else "")
+        cur_limit_min = _parse_slurm_timelimit_minutes(m_tl.group(1) if m_tl else "")
+        if cur_limit_min is None:
+            continue
+        start_ts = _parse_slurm_timestamp(m_st.group(1) if m_st else "")
+        end_ts = _parse_slurm_timestamp(m_et.group(1) if m_et else "")
+
+        m_tag = re.search(r"spark_auto_clamped:(INF|\d+)", admin_comment)
+        orig_cap_min: Optional[int] = None
+        eligible = False
+        if m_tag:
+            eligible = True
+            if m_tag.group(1) != "INF":
+                orig_cap_min = int(m_tag.group(1))
+        elif end_ts is not None and abs(end_ts - int(prev_end_ts)) <= 180:
+            eligible = True
+        if not eligible:
+            continue
+
+        if state == "RUNNING" and start_ts is not None:
+            avail_min = max(1, (int(new_end_ts) - start_ts) // 60)
+        else:
+            avail_min = max(1, (int(new_end_ts) - ts) // 60)
+
+        target_min = min(avail_min, orig_cap_min) if orig_cap_min is not None else avail_min
+        if target_min <= cur_limit_min:
+            continue
+
+        upd = _run(
+            ["/usr/bin/scontrol", "update", f"JobId={job_id}", f"TimeLimit={target_min}"],
+            c_locale=True,
+        )
+        if upd.returncode == 0:
+            extended.append({
+                "job_id": job_id,
+                "old_limit_min": cur_limit_min,
+                "new_limit_min": target_min,
+            })
+        else:
+            errors.append(f"job {job_id}: {upd.stderr.strip() or upd.stdout.strip()}")
+
+    return {"extended": extended, "errors": errors}
+
+
 def hard_reclaim_user(
     username: str,
     uid: int,
@@ -1523,6 +1709,7 @@ def hard_reclaim_user(
     unbooked_quota: Dict[str, Any],
     next_active_username: Optional[str] = None,
     reason: str = "预约已结束",
+    gpu_lock: Optional[Any] = None,
 ) -> Dict[str, Any]:
     ok, msg, entry = _validate_managed_human_user(username)
     if not ok or entry is None or entry.pw_uid != uid or uid < 1000:
@@ -1533,11 +1720,22 @@ def hard_reclaim_user(
     slurm_part_ok, slurm_part_msg = sync_slurm_partition(next_active_username)
     slurm_cancel = cancel_slurm_user_jobs(username, wait_seconds=10.0)
 
-    # 1. Immediately revoke GPU ACL (keeping next_active_username if any)
-    acl_ok, acl_msg = apply_gpu_acls(next_active_username)
+    # 1. Atomically revoke GPU ACL, inspect GPU PIDs (nvidia-smi), and re-lock ACL under gpu_lock
+    if gpu_lock is not None:
+        with gpu_lock:
+            acl_ok, acl_msg = apply_gpu_acls(next_active_username)
+            gpu_pids = _find_user_gpu_pids(uid)
+            relock_ok, relock_msg = apply_gpu_acls(next_active_username)
+            if not relock_ok:
+                acl_ok, acl_msg = relock_ok, relock_msg
+    else:
+        acl_ok, acl_msg = apply_gpu_acls(next_active_username)
+        gpu_pids = _find_user_gpu_pids(uid)
+        relock_ok, relock_msg = apply_gpu_acls(next_active_username)
+        if not relock_ok:
+            acl_ok, acl_msg = relock_ok, relock_msg
 
     # 2. Kill GPU compute processes owned by user (never touching desktop Xorg/gnome-shell)
-    gpu_pids = _find_user_gpu_pids(uid)
     gpu_termed, gpu_killed = _terminate_pids(gpu_pids, wait_seconds=10.0, expected_uid=uid)
 
     # 3. Drop user slice immediately to unbooked limits
@@ -1572,7 +1770,77 @@ def hard_reclaim_user(
     }
 
 
-def _stop_user_jupyter_units(username: str, uid: int) -> None:
+def get_running_jupyter_units_cpu() -> Dict[str, Tuple[str, int]]:
+    """Return {linux_username: (systemd_unit_name, cpu_usage_nsec)} for running JupyterHub servers."""
+    res = _run(
+        [
+            "/usr/bin/systemctl",
+            "list-units",
+            "--type=service",
+            "--state=running",
+            "--plain",
+            "--no-legend",
+            "jupyter-*-singleuser.service",
+        ],
+        c_locale=True,
+    )
+    if res.returncode != 0 or not res.stdout.strip():
+        return {}
+    units: List[str] = []
+    for line in res.stdout.splitlines():
+        parts = line.split()
+        if parts:
+            units.append(parts[0])
+    if not units:
+        return {}
+
+    show_res = _run(
+        ["/usr/bin/systemctl", "show", *units, "-p", "Id", "-p", "MainPID", "-p", "CPUUsageNSec"],
+        c_locale=True,
+    )
+    out: Dict[str, Tuple[str, int]] = {}
+    if show_res.returncode != 0 or not show_res.stdout.strip():
+        return out
+    blocks: List[Dict[str, str]] = []
+    cur: Dict[str, str] = {}
+    for raw_line in show_res.stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            if cur:
+                blocks.append(cur)
+                cur = {}
+            continue
+        if "=" in line:
+            k, v = line.split("=", 1)
+            cur[k.strip()] = v.strip()
+    if cur:
+        blocks.append(cur)
+
+    for blk in blocks:
+        unit_id = blk.get("Id", "")
+        if not unit_id:
+            continue
+        mp_txt = blk.get("MainPID", "")
+        cpu_txt = blk.get("CPUUsageNSec", "")
+        cpu_ns = int(cpu_txt) if cpu_txt.isdigit() else 0
+        uname = ""
+        if mp_txt.isdigit() and int(mp_txt) > 0:
+            puid, _ = get_pid_uid_and_comm(int(mp_txt))
+            if puid is not None and puid >= 1000:
+                try:
+                    uname = pwd.getpwuid(puid).pw_name
+                except KeyError:
+                    uname = ""
+        if not uname:
+            m = re.match(r"^jupyter-(.+)-singleuser\.service$", unit_id)
+            if m:
+                uname = m.group(1)
+        if uname:
+            out[uname] = (unit_id, cpu_ns)
+    return out
+
+
+def stop_user_jupyter_units(username: str, uid: int) -> bool:
     units: Set[str] = {f"jupyter-{username}-singleuser.service"}
     lst = _run(
         [
@@ -1586,12 +1854,14 @@ def _stop_user_jupyter_units(username: str, uid: int) -> None:
         ],
         c_locale=True,
     )
+    running_units: Set[str] = set()
     if lst.returncode == 0:
         for line in lst.stdout.splitlines():
             parts = line.split()
             if not parts:
                 continue
             unit = parts[0]
+            running_units.add(unit)
             if unit in units:
                 continue
             mp = _run(
@@ -1603,8 +1873,16 @@ def _stop_user_jupyter_units(username: str, uid: int) -> None:
                 puid, _ = get_pid_uid_and_comm(int(pid_txt))
                 if puid == uid:
                     units.add(unit)
+    stopped_any = False
     for unit in sorted(units):
-        _run(["/usr/bin/systemctl", "stop", unit], c_locale=True)
+        res = _run(["/usr/bin/systemctl", "stop", unit], c_locale=True)
+        if res.returncode == 0 and unit in running_units:
+            stopped_any = True
+    return stopped_any
+
+
+def _stop_user_jupyter_units(username: str, uid: int) -> None:
+    stop_user_jupyter_units(username, uid)
 
 
 def evict_unbooked_user(username: str, uid: int, reason: str = "非预约连续登录已满 6 小时") -> Dict[str, Any]:

@@ -16,6 +16,7 @@ rm -f /etc/systemd/system/spark-booking-enforcer.service.d/10-after-slurm.conf
 rm -f /etc/systemd/system/slurmctld.service.d/10-after-slurmdbd.conf
 rm -f /etc/profile.d/90-spark-conda.sh
 rm -f /etc/profile.d/99-spark-booking-status.sh
+rm -f /etc/logrotate.d/spark-slurm
 rm -f /etc/udev/rules.d/99-spark-gpu-booking.rules
 rm -f /etc/modprobe.d/zz-spark-gpu-permissions.conf
 if [ -f /etc/gdm3/PostLogin/Default ] && grep -q "# spark-booking:" /etc/gdm3/PostLogin/Default 2>/dev/null; then
@@ -23,7 +24,7 @@ if [ -f /etc/gdm3/PostLogin/Default ] && grep -q "# spark-booking:" /etc/gdm3/Po
 fi
 rm -f /etc/tmpfiles.d/spark-booking.conf
 rm -f /usr/local/bin/spark-booking-cli
-rm -f /run/spark-booking/slurm_active.env /run/spark-booking/status.json /run/spark-booking/metrics.json /run/spark-booking/enforcer.pid
+rm -f /run/spark-booking/slurm_active.env /run/spark-booking/status.json /run/spark-booking/metrics.json /run/spark-booking/metrics.touch /run/spark-booking/enforcer.pid
 
 udevadm control --reload-rules || true
 systemctl daemon-reload

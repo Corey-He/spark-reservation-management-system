@@ -13,19 +13,28 @@ if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
 from common.config import (
+    get_admin_jupyter_idle_seconds,
     get_config_mtime_ns,
+    get_contiguous_gap_seconds,
     get_enforcer_pid_path,
     get_metrics_json_path,
+    get_metrics_touch_path,
     get_run_dir,
     get_slurm_default_account,
+    get_slurm_state_path,
     get_status_json_path,
+    get_telemetry_config,
     get_web_public_url,
     load_config,
 )
 from common.db import (
     checkpoint_wal,
     db_session,
+    find_recent_completed_for_continuation,
     get_active_reservation,
+    get_bridged_continuation,
+    get_contiguous_chain_end_ts,
+    get_effective_active_reservation,
     init_db,
     log_audit,
     run_db_maintenance,
@@ -35,23 +44,30 @@ from common.sysops import (
     apply_gpu_acls,
     apply_slice_limits,
     cancel_slurm_user_jobs,
+    conda_provisioning_available,
     ensure_slurm_account_user,
     evict_unbooked_user,
+    extend_slurm_user_jobs,
     get_active_loginctl_users,
     get_all_disk_quotas,
     get_all_user_slice_usage,
     get_cpu_freq_ghz,
     get_gpu_status,
     get_host_sensors,
+    get_running_jupyter_units_cpu,
     get_system_boot_time,
     get_system_stats,
     get_uid,
     get_user_pids,
     hard_reclaim_user,
+    has_stale_conda_provisioning,
     notify_user_ttys,
+    provision_user_conda,
     read_proc_stat_totals,
+    seat0_gui_users_from_sessions,
     set_disk_quota,
     slurm_available,
+    stop_user_jupyter_units,
     sync_slurm_partition,
     write_slurm_active_env,
 )
@@ -109,9 +125,44 @@ class EnforcerDaemon:
         self.last_active_res_id: Optional[int] = None
         self.last_slice_applied: Dict[int, str] = {}
         self.synced_slurm_users: Dict[str, str] = {}
+        self._last_slurm_chain: Tuple[Optional[str], Optional[int]] = self._read_last_slurm_chain()
+        self._admin_jh_idle: Dict[str, Tuple[int, int]] = {}
+        self._conda_recovery_started: set = set()
         self._prev_cpu_totals: Optional[Tuple[int, int]] = None
         self._prev_user_cpu: Dict[int, Tuple[int, float]] = {}
         self._metrics_history: Deque[Dict[str, Any]] = deque(maxlen=360)
+
+    def _read_last_slurm_chain(self) -> Tuple[Optional[str], Optional[int]]:
+        state_path = get_slurm_state_path()
+        try:
+            if not state_path.exists():
+                return None, None
+            user = ""
+            end_ts = 0
+            for line in state_path.read_text(encoding="utf-8").splitlines():
+                if line.startswith("ACTIVE_USER="):
+                    user = line.split("=", 1)[1].strip()
+                elif line.startswith("ACTIVE_END_TS="):
+                    val = line.split("=", 1)[1].strip()
+                    if val.isdigit():
+                        end_ts = int(val)
+            return (user or None), (end_ts if end_ts > 0 else None)
+        except OSError:
+            return None, None
+
+    def _get_metrics_touch_mtime(self) -> Optional[float]:
+        try:
+            return get_metrics_touch_path().stat().st_mtime
+        except OSError:
+            return None
+
+    def _current_telemetry_interval(self, now: Optional[float] = None) -> int:
+        tc = get_telemetry_config(self.cfg)
+        ts = time.time() if now is None else float(now)
+        mtime = self._get_metrics_touch_mtime()
+        if mtime is not None and (ts - mtime) <= tc["active_window"]:
+            return tc["active_interval"]
+        return tc["idle_interval"]
 
     def _reload_config_if_changed(self, force: bool = False) -> None:
         cur_mtime = get_config_mtime_ns()
@@ -183,6 +234,7 @@ class EnforcerDaemon:
         run_dir.mkdir(parents=True, exist_ok=True)
         pol = self.cfg.get("policy", {})
         quotas = self.cfg.get("quotas", {})
+        chain_end_ts = int(active_res.get("chain_end_ts") or active_res["end_ts"]) if active_res else None
         payload = {
             "updated_at": now,
             "web_url": get_web_public_url(self.cfg),
@@ -191,8 +243,11 @@ class EnforcerDaemon:
             "active_reservation_id": active_res["id"] if active_res else None,
             "active_start_ts": active_res["start_ts"] if active_res else None,
             "active_end_ts": active_res["end_ts"] if active_res else None,
-            "active_remaining_sec": max(0, active_res["end_ts"] - now) if active_res else 0,
+            "active_chain_end_ts": chain_end_ts,
+            "active_is_bridged": bool(active_res.get("is_bridged", False)) if active_res else False,
+            "active_remaining_sec": max(0, chain_end_ts - now) if chain_end_ts else 0,
             "active_purpose": active_res["purpose"] if active_res else "",
+            "contiguous_gap_minutes": get_contiguous_gap_seconds(self.cfg) // 60,
             "gpu_idle_seconds": active_res["idle_seconds"] if active_res else 0,
             "gpu_idle_warn_seconds": int(pol.get("gpu_idle_warn_minutes", 300)) * 60,
             "gpu_idle_cancel_seconds": int(pol.get("gpu_idle_cancel_minutes", 360)) * 60,
@@ -267,6 +322,7 @@ class EnforcerDaemon:
             unbooked_quota=target_quota,
             next_active_username=next_active_username,
             reason=reason,
+            gpu_lock=self._gpu_lock,
         )
         with db_session(immediate=True) as conn:
             log_audit(
@@ -312,12 +368,14 @@ class EnforcerDaemon:
         unbooked_max_sec = int(pol.get("unbooked_login_max_minutes", 360)) * 60
         pre_start_sec = int(pol.get("pre_start_remind_minutes", 10)) * 60
         pre_end_sec = int(pol.get("pre_end_remind_minutes", 15)) * 60
+        contiguous_gap_sec = get_contiguous_gap_seconds(self.cfg)
         booked_desc = _format_cpu_mem_desc(quotas.get("booked"))
         idle_warn_h = _fmt_hours(idle_warn_sec)
         idle_cancel_h = _fmt_hours(idle_cancel_sec)
         unbooked_max_h = _fmt_hours(unbooked_max_sec)
 
         reclaim_queue = []
+        expired_active_list = []
         notify_queue = []
         tty_notify_queue = []
 
@@ -366,7 +424,7 @@ class EnforcerDaemon:
                     (now, r["id"]),
                 )
                 log_audit(conn, "enforcer", "booking_expired", r["username"], f"res#{r['id']}")
-                reclaim_queue.append((r["username"], f"预约 #{r['id']} 已到期"))
+                expired_active_list.append((r["username"], int(r["id"]), int(r["end_ts"])))
 
             # 2b. Cancel active reservation if its owner was disabled
             active_chk = get_active_reservation(conn)
@@ -418,72 +476,57 @@ class EnforcerDaemon:
                     continue
                 existing_act = get_active_reservation(conn, now=now)
                 if existing_act is None:
-                    conn.execute(
-                        "UPDATE reservations SET status='active', idle_seconds=0, warned_5h=0, updated_at=? WHERE id=?",
-                        (now, r["id"]),
+                    prev_cont = find_recent_completed_for_continuation(
+                        conn,
+                        r["username"],
+                        int(r["start_ts"]),
+                        max_gap_sec=contiguous_gap_sec,
                     )
-                    log_audit(conn, "enforcer", "booking_activated", r["username"], f"res#{r['id']}")
-                    notify_queue.append((
-                        "booking_started",
-                        f"预约已生效：{r['username']}",
-                        (
-                            f"预约人员：`{r['username']}`\n\n"
-                            f"时段：`{_fmt_ts(r['start_ts'])}` ~ `{_fmt_ts(r['end_ts'])}`\n\n"
-                            f"已解锁 **{booked_desc} / 独占 GPU**。若 GPU 连续空闲超过 {idle_cancel_h} 小时将自动释放预约。"
-                        ),
-                        r["username"],
-                    ))
-                    tty_notify_queue.append((
-                        r["username"],
-                        f"你的预约 #{r['id']} 已生效（至 {_fmt_ts(r['end_ts'])}），已解锁 {booked_desc} / 独占 GPU。",
-                    ))
-
-            # 4. Pre-start and pre-end reminders
-            if pre_start_sec > 0:
-                rows = conn.execute(
-                    """
-                    SELECT * FROM reservations
-                    WHERE status='approved' AND warned_pre_start=0
-                      AND start_ts > ? AND start_ts <= ?
-                    """,
-                    (now, now + pre_start_sec),
-                ).fetchall()
-                for r in rows:
-                    conn.execute("UPDATE reservations SET warned_pre_start=1 WHERE id=?", (r["id"],))
-                    tty_notify_queue.append((
-                        r["username"],
-                        f"你的预约 #{r['id']} 将于 {_fmt_ts(r['start_ts'])} 开始。",
-                    ))
-                    notify_queue.append((
-                        "pre_start_remind",
-                        f"预约即将开始：{r['username']}",
-                        f"预约 #{r['id']} 将于 `{_fmt_ts(r['start_ts'])}` 开始，请准备上线。",
-                        r["username"],
-                    ))
-
-            if pre_end_sec > 0:
-                rows = conn.execute(
-                    """
-                    SELECT * FROM reservations
-                    WHERE status='active' AND warned_pre_end=0
-                      AND end_ts > ? AND end_ts <= ?
-                    """,
-                    (now, now + pre_end_sec),
-                ).fetchall()
-                for r in rows:
-                    conn.execute("UPDATE reservations SET warned_pre_end=1 WHERE id=?", (r["id"],))
-                    tty_notify_queue.append((
-                        r["username"],
-                        f"注意：你的预约 #{r['id']} 将于 {_fmt_ts(r['end_ts'])} 到期，届时将收回 GPU 使用权限并清理运行中的计算任务，请及时保存结果。",
-                    ))
-                    notify_queue.append((
-                        "pre_end_remind",
-                        f"预约即将到期：{r['username']}",
-                        f"预约 #{r['id']} 将于 `{_fmt_ts(r['end_ts'])}` 到期，届时将收回 GPU 使用权限并恢复默认资源限制，请及时保存结果。",
-                        r["username"],
-                    ))
+                    if prev_cont is not None:
+                        carry_idle = int(prev_cont.get("idle_seconds") or 0)
+                        carry_warned = int(prev_cont.get("warned_5h") or 0)
+                        conn.execute(
+                            "UPDATE reservations SET status='active', idle_seconds=?, warned_5h=?, updated_at=? WHERE id=?",
+                            (carry_idle, carry_warned, now, r["id"]),
+                        )
+                        log_audit(conn, "enforcer", "booking_activated", r["username"], f"res#{r['id']} continued_from=res#{prev_cont['id']}")
+                        notify_queue.append((
+                            "booking_started",
+                            f"连续预约已无缝衔接：{r['username']}",
+                            (
+                                f"预约人员：`{r['username']}`\n\n"
+                                f"续接时段：`{_fmt_ts(r['start_ts'])}` ~ `{_fmt_ts(r['end_ts'])}`\n\n"
+                                f"已保留 GPU 使用权限与运行中任务（**{booked_desc} / 独占 GPU**），不会中断当前计算。若 GPU 连续空闲超过 {idle_cancel_h} 小时将自动释放预约。"
+                            ),
+                            r["username"],
+                        ))
+                        tty_notify_queue.append((
+                            r["username"],
+                            f"连续预约 #{r['id']} 已无缝衔接（至 {_fmt_ts(r['end_ts'])}），GPU 与运行中任务已持续保留。",
+                        ))
+                    else:
+                        conn.execute(
+                            "UPDATE reservations SET status='active', idle_seconds=0, warned_5h=0, updated_at=? WHERE id=?",
+                            (now, r["id"]),
+                        )
+                        log_audit(conn, "enforcer", "booking_activated", r["username"], f"res#{r['id']}")
+                        notify_queue.append((
+                            "booking_started",
+                            f"预约已生效：{r['username']}",
+                            (
+                                f"预约人员：`{r['username']}`\n\n"
+                                f"时段：`{_fmt_ts(r['start_ts'])}` ~ `{_fmt_ts(r['end_ts'])}`\n\n"
+                                f"已解锁 **{booked_desc} / 独占 GPU**。若 GPU 连续空闲超过 {idle_cancel_h} 小时将自动释放预约。"
+                            ),
+                            r["username"],
+                        ))
+                        tty_notify_queue.append((
+                            r["username"],
+                            f"你的预约 #{r['id']} 已生效（至 {_fmt_ts(r['end_ts'])}），已解锁 {booked_desc} / 独占 GPU。",
+                        ))
 
             # 5. GPU idle tracking for current active reservation
+            idle_cancelled = False
             active_res = get_active_reservation(conn, now=now)
             if active_res:
                 act_user = active_res["username"]
@@ -528,6 +571,7 @@ class EnforcerDaemon:
                     ))
                     reclaim_queue.append((act_user, f"GPU 连续空闲超过 {idle_cancel_h} 小时，自动取消预约 #{active_res['id']}"))
                     active_res = None
+                    idle_cancelled = True
                 else:
                     if new_idle >= idle_warn_sec and new_warned == 0:
                         new_warned = 1
@@ -548,8 +592,99 @@ class EnforcerDaemon:
                     active_res["idle_seconds"] = new_idle
                     active_res["warned_5h"] = new_warned
 
-            current_active_user = active_res["username"] if active_res else None
+            # Resolve effective active holder (preserving ownership across same-user contiguous / short-gap chains)
+            if active_res is not None:
+                chain_end_ts, next_chained = get_contiguous_chain_end_ts(
+                    conn,
+                    active_res["username"],
+                    int(active_res["end_ts"]),
+                    max_gap_sec=contiguous_gap_sec,
+                    exclude_id=int(active_res["id"]),
+                )
+                active_res["chain_end_ts"] = int(chain_end_ts)
+                active_res["is_bridged"] = False
+                active_res["continued_to_id"] = int(next_chained["id"]) if next_chained else None
+                effective_res = active_res
+            elif not idle_cancelled:
+                effective_res = get_bridged_continuation(conn, now=now, max_gap_sec=contiguous_gap_sec)
+            else:
+                effective_res = None
+
+            current_active_user = effective_res["username"] if effective_res else None
+            effective_end_ts = int(effective_res["chain_end_ts"]) if effective_res else None
             self.last_active_res_id = active_res["id"] if active_res else None
+
+            # Decide whether expired active reservations seamlessly continued or must be reclaimed
+            for uname, rid, end_ts in expired_active_list:
+                if uname == current_active_user and effective_res is not None:
+                    if effective_res.get("is_bridged"):
+                        gap_sec = max(0, int(effective_res["bridge_until_ts"]) - end_ts)
+                        detail = f"res#{rid} -> bridge({gap_sec}s) -> res#{effective_res['next_id']}"
+                    else:
+                        detail = f"res#{rid} -> res#{effective_res['id']}"
+                    log_audit(conn, "enforcer", "booking_continued", uname, detail)
+                else:
+                    reclaim_queue.append((uname, f"预约 #{rid} 已到期"))
+
+            # 4. Pre-start and pre-end reminders (suppressed for internal segments of a contiguous same-user chain)
+            if pre_start_sec > 0:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM reservations
+                    WHERE status='approved' AND warned_pre_start=0
+                      AND start_ts > ? AND start_ts <= ?
+                    """,
+                    (now, now + pre_start_sec),
+                ).fetchall()
+                for r in rows:
+                    if (
+                        effective_res is not None
+                        and effective_res["username"] == r["username"]
+                        and int(r["start_ts"]) <= int(effective_res["chain_end_ts"])
+                    ):
+                        continue
+                    conn.execute("UPDATE reservations SET warned_pre_start=1 WHERE id=?", (r["id"],))
+                    tty_notify_queue.append((
+                        r["username"],
+                        f"你的预约 #{r['id']} 将于 {_fmt_ts(r['start_ts'])} 开始。",
+                    ))
+                    notify_queue.append((
+                        "pre_start_remind",
+                        f"预约即将开始：{r['username']}",
+                        f"预约 #{r['id']} 将于 `{_fmt_ts(r['start_ts'])}` 开始，请准备上线。",
+                        r["username"],
+                    ))
+
+            if pre_end_sec > 0:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM reservations
+                    WHERE status='active' AND warned_pre_end=0
+                      AND end_ts > ? AND end_ts <= ?
+                    """,
+                    (now, now + pre_end_sec),
+                ).fetchall()
+                for r in rows:
+                    c_end, _ = get_contiguous_chain_end_ts(
+                        conn,
+                        r["username"],
+                        int(r["end_ts"]),
+                        max_gap_sec=contiguous_gap_sec,
+                        exclude_id=int(r["id"]),
+                    )
+                    if c_end > int(r["end_ts"]):
+                        continue
+                    conn.execute("UPDATE reservations SET warned_pre_end=1 WHERE id=?", (r["id"],))
+                    tty_notify_queue.append((
+                        r["username"],
+                        f"注意：你的预约 #{r['id']} 将于 {_fmt_ts(r['end_ts'])} 到期，届时将收回 GPU 使用权限并清理运行中的计算任务，请及时保存结果。",
+                    ))
+                    notify_queue.append((
+                        "pre_end_remind",
+                        f"预约即将到期：{r['username']}",
+                        f"预约 #{r['id']} 将于 `{_fmt_ts(r['end_ts'])}` 到期，届时将收回 GPU 使用权限并恢复默认资源限制，请及时保存结果。",
+                        r["username"],
+                    ))
 
             # Detect external cancellation of a previously active user
             if self.last_active_user and self.last_active_user != current_active_user:
@@ -572,12 +707,43 @@ class EnforcerDaemon:
             self._desired_acl_user = current_active_user
 
         # Update Slurm active state BEFORE hard reclaims so job_submit.lua locks immediately
+        prev_slurm_user, prev_slurm_end = self._last_slurm_chain
         write_slurm_active_env(
             active_username=current_active_user,
             active_uid=get_uid(current_active_user) if current_active_user else None,
-            active_end_ts=int(active_res["end_ts"]) if active_res else None,
+            active_end_ts=effective_end_ts,
             web_url=get_web_public_url(self.cfg),
         )
+        if (
+            current_active_user
+            and prev_slurm_user == current_active_user
+            and prev_slurm_end
+            and effective_end_ts
+            and effective_end_ts > prev_slurm_end
+        ):
+            ext_res = extend_slurm_user_jobs(
+                current_active_user,
+                prev_end_ts=prev_slurm_end,
+                new_end_ts=effective_end_ts,
+                now=now,
+            )
+            if ext_res.get("extended"):
+                with db_session(immediate=True) as conn:
+                    log_audit(
+                        conn,
+                        "enforcer",
+                        "slurm_job_extended",
+                        current_active_user,
+                        json.dumps(ext_res, ensure_ascii=False),
+                    )
+                job_ids = ", ".join(f"#{j['job_id']}" for j in ext_res["extended"])
+                tty_notify_queue.append((
+                    current_active_user,
+                    f"已自动将你连续预约内的 Slurm 作业（{job_ids}）最大运行时长延长至 {_fmt_ts(effective_end_ts)}。",
+                ))
+            if ext_res.get("errors"):
+                print(f"[enforcer] extend_slurm_user_jobs errors: {ext_res['errors']}", flush=True)
+        self._last_slurm_chain = (current_active_user, effective_end_ts)
         for uname, msg in tty_notify_queue:
             notify_user_ttys(uname, msg)
         for uname, reason in reclaim_queue:
@@ -610,6 +776,13 @@ class EnforcerDaemon:
             self._prev_user_cpu.pop(stale_uid, None)
         for stale_uname in [k for k in self.synced_slurm_users if k not in active_usernames]:
             self.synced_slurm_users.pop(stale_uname, None)
+        for stale_uname in [k for k in self._admin_jh_idle if k not in active_usernames]:
+            self._admin_jh_idle.pop(stale_uname, None)
+
+        admin_jh_idle_sec = get_admin_jupyter_idle_seconds(self.cfg)
+        jh_cpu_map = get_running_jupyter_units_cpu() if admin_jh_idle_sec > 0 else {}
+        gpu_active_users = {app.get("username") for app in (gpu.get("compute_apps") or []) if app.get("username")}
+        conda_avail = conda_provisioning_available()
 
         unbooked_presence: Dict[str, bool] = {}
         for u in users:
@@ -648,6 +821,63 @@ class EnforcerDaemon:
                     self.synced_slurm_users[uname] = u["role"]
                 else:
                     print(f"[enforcer] sacctmgr sync {uname} failed: {msg_sl}", flush=True)
+
+            if conda_avail and uname not in self._conda_recovery_started and has_stale_conda_provisioning(uname):
+                self._conda_recovery_started.add(uname)
+
+                def _recover_conda(target_user: str) -> None:
+                    try:
+                        ok_cd, msg_cd = provision_user_conda(target_user)
+                        if not ok_cd:
+                            print(f"[enforcer] conda recovery failed for {target_user}: {msg_cd}", flush=True)
+                    except Exception as e:
+                        print(f"[enforcer] conda recovery error for {target_user}: {e}", flush=True)
+
+                threading.Thread(
+                    target=_recover_conda,
+                    args=(uname,),
+                    name=f"conda-recover-{uname}",
+                    daemon=True,
+                ).start()
+
+            if admin_jh_idle_sec > 0 and is_admin and uname != current_active_user and uname in jh_cpu_map:
+                _, cur_cpu_ns = jh_cpu_map[uname]
+                if uname in gpu_active_users:
+                    self._admin_jh_idle[uname] = (cur_cpu_ns, 0)
+                else:
+                    prev_jh = self._admin_jh_idle.get(uname)
+                    if prev_jh is None or cur_cpu_ns < prev_jh[0]:
+                        new_jh_idle = 0
+                    else:
+                        cpu_cores = (cur_cpu_ns - prev_jh[0]) / (max(1, delta) * 1e9)
+                        new_jh_idle = (prev_jh[1] + delta) if cpu_cores < 0.02 else 0
+                    if new_jh_idle >= admin_jh_idle_sec:
+                        stopped = stop_user_jupyter_units(uname, uid)
+                        self._admin_jh_idle.pop(uname, None)
+                        if stopped:
+                            idle_h = _fmt_hours(new_jh_idle)
+                            with db_session(immediate=True) as conn:
+                                log_audit(
+                                    conn,
+                                    "enforcer",
+                                    "admin_jupyter_idle_stopped",
+                                    uname,
+                                    f"idle_seconds={new_jh_idle}",
+                                )
+                            self._safe_notify(
+                                event_type="admin_jupyter_idle_stopped",
+                                title=f"已自动停止空闲 JupyterLab：{uname}",
+                                content=(
+                                    f"管理员 `{uname}` 未预约期间的 JupyterLab 实例已连续空闲约 {idle_h} 小时，"
+                                    f"已自动释放内存（SSH 会话与本地桌面不受影响，需要时可重新打开 JupyterHub）。"
+                                ),
+                                target_user=uname,
+                                at_users=[uname],
+                            )
+                    else:
+                        self._admin_jh_idle[uname] = (cur_cpu_ns, new_jh_idle)
+            else:
+                self._admin_jh_idle.pop(uname, None)
 
             if not (is_admin or uname == current_active_user):
                 has_session = bool(sessions_by_user.get(uname))
@@ -729,7 +959,7 @@ class EnforcerDaemon:
                 at_users=[uname],
             )
 
-        self._write_status_json(active_res, next_res, gpu, now)
+        self._write_status_json(effective_res, next_res, gpu, now)
 
         # Periodic lightweight DB retention & WAL checkpoint (every 6 hours)
         if now - self._last_maintenance_ts >= 6 * 3600:
@@ -752,9 +982,12 @@ class EnforcerDaemon:
         ts = int(time.time()) if now is None else int(now)
         mono = time.monotonic()
 
+        sessions_by_user = get_active_loginctl_users()
+        gui_users = seat0_gui_users_from_sessions(sessions_by_user)
+
         with self._gpu_lock:
             gpu = get_gpu_status()
-            pre_acl_ok, pre_acl_msg = apply_gpu_acls(self._desired_acl_user)
+            pre_acl_ok, pre_acl_msg = apply_gpu_acls(self._desired_acl_user, gui_users=gui_users)
             if not pre_acl_ok:
                 print(f"[telemetry] post-nvidia-smi apply_gpu_acls failed: {pre_acl_msg}", flush=True)
 
@@ -780,10 +1013,14 @@ class EnforcerDaemon:
                 dict(r)
                 for r in conn.execute("SELECT username, uid, role, display_name, disabled FROM users_meta").fetchall()
             ]
-            active_res = get_active_reservation(conn, now=ts)
+            active_res = get_effective_active_reservation(
+                conn,
+                now=ts,
+                max_gap_sec=get_contiguous_gap_seconds(self.cfg),
+            )
             active_user = active_res["username"] if active_res else None
 
-        usage_map = get_all_user_slice_usage(users)
+        usage_map = get_all_user_slice_usage(users, sessions_by_user=sessions_by_user)
         gpu_apps = gpu.get("compute_apps", []) or []
         users_live = []
         for u in users:
@@ -851,7 +1088,7 @@ class EnforcerDaemon:
 
         payload: Dict[str, Any] = {
             "updated_at": ts,
-            "interval_seconds": 3,
+            "interval_seconds": self._current_telemetry_interval(ts),
             "hardware": {
                 "cpu_count": cpu_count,
                 "mem_total_gb": mem_total_gb,
@@ -883,8 +1120,19 @@ class EnforcerDaemon:
                 self.collect_metrics_sample()
             except Exception as e:
                 print(f"[enforcer] telemetry error: {e}", flush=True)
-            wait_sec = max(0.5, 3.0 - (time.monotonic() - t0))
-            self.stop_event.wait(timeout=wait_sec)
+            tc = get_telemetry_config(self.cfg)
+            target_interval = self._current_telemetry_interval()
+            remaining = max(0.5, target_interval - (time.monotonic() - t0))
+            last_touch = self._get_metrics_touch_mtime()
+            while remaining > 0 and not self.stop_event.is_set():
+                step = min(remaining, float(tc["active_interval"]))
+                if self.stop_event.wait(timeout=step):
+                    return
+                remaining -= step
+                if remaining > 0 and target_interval > tc["active_interval"]:
+                    cur_touch = self._get_metrics_touch_mtime()
+                    if cur_touch != last_touch:
+                        break
 
     def run_forever(self) -> None:
         self._write_pid()

@@ -21,7 +21,9 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from common.config import (
+    get_contiguous_gap_seconds,
     get_metrics_json_path,
+    get_metrics_touch_path,
     get_slurm_default_account,
     get_status_json_path,
     get_web_public_url,
@@ -36,7 +38,7 @@ from common.db import (
     db_session,
     find_slot_conflict,
     find_user_pending_overlap,
-    get_active_reservation,
+    get_effective_active_reservation,
     get_user_meta,
     init_db,
     list_admins,
@@ -51,7 +53,6 @@ from common.sysops import (
     ensure_slurm_account_user,
     get_all_disk_quotas,
     get_all_user_slice_usage,
-    get_gpu_status,
     get_slice_status,
     get_slice_statuses_batch,
     get_slurm_queue,
@@ -319,19 +320,13 @@ def _read_cached_gpu_snapshot(max_age_sec: int = 120) -> Dict[str, Any]:
     }
 
 
-def _get_cached_gpu_status(max_age_sec: int = 90) -> Dict[str, Any]:
-    """Read GPU status snapshot maintained by enforcer to avoid invoking nvidia-smi on web polls."""
-    status_path = get_status_json_path()
+def _touch_metrics_activity() -> None:
     try:
-        if status_path.exists():
-            data = json.loads(status_path.read_text(encoding="utf-8"))
-            updated_at = int(data.get("updated_at") or 0)
-            gpu = data.get("gpu")
-            if isinstance(gpu, dict) and (int(time.time()) - updated_at) <= max_age_sec:
-                return gpu
-    except (OSError, ValueError, TypeError):
+        touch_path = get_metrics_touch_path()
+        touch_path.parent.mkdir(parents=True, exist_ok=True)
+        touch_path.touch(exist_ok=True)
+    except OSError:
         pass
-    return get_gpu_status()
 
 
 def _sign_token(username: str, ttl_hours: int = 24, token_version: int = 1) -> str:
@@ -513,6 +508,7 @@ def public_info():
             "gpu_idle_warn_minutes": int(pol.get("gpu_idle_warn_minutes", 300)),
             "gpu_idle_cancel_minutes": int(pol.get("gpu_idle_cancel_minutes", 360)),
             "unbooked_login_max_minutes": int(pol.get("unbooked_login_max_minutes", 360)),
+            "contiguous_gap_minutes": get_contiguous_gap_seconds(c) // 60,
         },
         "quotas": {
             "booked": _pick_quota("booked", "1600%", "100G"),
@@ -649,7 +645,11 @@ def overview(user: Dict[str, Any] = Depends(get_current_user)):
         "status": "ok",
     })
     with db_session() as conn:
-        active_res = get_active_reservation(conn, now=now)
+        active_res = get_effective_active_reservation(
+            conn,
+            now=now,
+            max_gap_sec=get_contiguous_gap_seconds(c),
+        )
         booked_sec = calc_user_booked_seconds(conn, user["username"], now)
         pending_cnt = conn.execute(
             "SELECT COUNT(*) AS c FROM reservations WHERE status='pending_approval' AND end_ts > ?",
@@ -672,7 +672,7 @@ def overview(user: Dict[str, Any] = Depends(get_current_user)):
     return {
         "server_time": now,
         "system": get_system_stats(disk_mount),
-        "gpu": _get_cached_gpu_status(),
+        "gpu": _read_cached_gpu_snapshot(max_age_sec=120),
         "slurm_jobs": slurm_jobs,
         "active_reservation": active_res,
         "policy": {
@@ -682,6 +682,7 @@ def overview(user: Dict[str, Any] = Depends(get_current_user)):
             "gpu_idle_cancel_minutes": int(pol.get("gpu_idle_cancel_minutes", 360)),
             "unbooked_login_max_minutes": int(pol.get("unbooked_login_max_minutes", 360)),
             "min_booking_minutes": int(pol.get("min_booking_minutes", 15)),
+            "contiguous_gap_minutes": get_contiguous_gap_seconds(c) // 60,
         },
         "quotas": quotas,
         "me": {
@@ -1010,7 +1011,11 @@ def admin_list_users(admin: Dict[str, Any] = Depends(require_admin)):
     all_dq = get_all_disk_quotas(disk_mount)
     with db_session(immediate=True) as conn:
         sync_existing_human_users(conn, int(c.get("quotas", {}).get("default_disk_quota_gb", 300)))
-        active_res = get_active_reservation(conn, now=now)
+        active_res = get_effective_active_reservation(
+            conn,
+            now=now,
+            max_gap_sec=get_contiguous_gap_seconds(c),
+        )
         users = [dict(r) for r in conn.execute("SELECT * FROM users_meta ORDER BY role ASC, username ASC").fetchall()]
         sessions = {
             r["username"]: dict(r)
@@ -1272,6 +1277,7 @@ def _parse_mem_cfg_gb(raw: Any) -> Optional[float]:
 
 @app.get("/api/metrics")
 def get_metrics(minutes: int = 15, user: Dict[str, Any] = Depends(get_current_user)):
+    _touch_metrics_activity()
     win_min = max(1, min(60, int(minutes)))
     now = int(time.time())
     cutoff = now - win_min * 60
@@ -1335,12 +1341,17 @@ def get_metrics(minutes: int = 15, user: Dict[str, Any] = Depends(get_current_us
 
 @app.get("/api/admin/online-users")
 def admin_online_users(admin: Dict[str, Any] = Depends(require_admin)):
+    _touch_metrics_activity()
     c = load_config()
     quotas = c.get("quotas", {}) or {}
     now = int(time.time())
     snap = _read_metrics_snapshot(max_age_sec=60)
     with db_session() as conn:
-        active_res = get_active_reservation(conn, now=now)
+        active_res = get_effective_active_reservation(
+            conn,
+            now=now,
+            max_gap_sec=get_contiguous_gap_seconds(c),
+        )
         active_user = active_res["username"] if active_res else None
         users = [
             dict(r)

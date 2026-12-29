@@ -389,6 +389,176 @@ def get_active_reservation(conn: sqlite3.Connection, now: Optional[int] = None) 
     return dict(row) if row else None
 
 
+def get_contiguous_chain_end_ts(
+    conn: sqlite3.Connection,
+    username: str,
+    start_after_ts: int,
+    max_gap_sec: int = 300,
+    exclude_id: Optional[int] = None,
+) -> Tuple[int, Optional[Dict[str, Any]]]:
+    """Walk forward across approved/active reservations to find contiguous chain end for username."""
+    meta = get_user_meta(conn, username)
+    if not meta or int(meta.get("disabled") or 0) != 0:
+        return int(start_after_ts), None
+
+    gap_limit = max(0, int(max_gap_sec))
+    sql = """
+        SELECT r.*, COALESCE(u.display_name, '') AS display_name
+        FROM reservations r
+        LEFT JOIN users_meta u ON u.username = r.username
+        WHERE r.status IN ('approved', 'active') AND r.end_ts > ?
+    """
+    params: List[Any] = [int(start_after_ts)]
+    if exclude_id is not None:
+        sql += " AND r.id != ?"
+        params.append(int(exclude_id))
+    sql += " ORDER BY r.start_ts ASC, r.id ASC"
+
+    rows = conn.execute(sql, params).fetchall()
+    cur_end = int(start_after_ts)
+    first_next: Optional[Dict[str, Any]] = None
+    for r in rows:
+        if r["username"] != username:
+            break
+        if int(r["start_ts"]) - cur_end > gap_limit:
+            break
+        if first_next is None:
+            first_next = dict(r)
+        cur_end = max(cur_end, int(r["end_ts"]))
+    return cur_end, first_next
+
+
+def find_recent_completed_for_continuation(
+    conn: sqlite3.Connection,
+    username: str,
+    start_ts: int,
+    max_gap_sec: int = 300,
+) -> Optional[Dict[str, Any]]:
+    """Return the latest completed reservation for username within max_gap_sec before start_ts, if unbroken."""
+    gap_limit = max(0, int(max_gap_sec))
+    prev = conn.execute(
+        """
+        SELECT * FROM reservations
+        WHERE status='completed' AND end_ts <= ? AND end_ts >= ?
+        ORDER BY end_ts DESC, id DESC LIMIT 1
+        """,
+        (int(start_ts), int(start_ts) - gap_limit),
+    ).fetchone()
+    if not prev or prev["username"] != username:
+        return None
+    intervening = conn.execute(
+        """
+        SELECT id FROM reservations
+        WHERE username=? AND status IN ('cancelled', 'cancelled_idle')
+          AND start_ts >= ? AND start_ts < ?
+        LIMIT 1
+        """,
+        (username, int(prev["end_ts"]), int(start_ts)),
+    ).fetchone()
+    if intervening:
+        return None
+    return dict(prev)
+
+
+def get_bridged_continuation(
+    conn: sqlite3.Connection,
+    now: int,
+    max_gap_sec: int = 300,
+) -> Optional[Dict[str, Any]]:
+    """If now sits inside a <=max_gap_sec gap between the same user's completed and next approved booking, bridge it."""
+    gap_limit = max(0, int(max_gap_sec))
+    if gap_limit <= 0:
+        return None
+    ts = int(now)
+    prev = conn.execute(
+        """
+        SELECT r.*,
+               u.username AS meta_username,
+               COALESCE(u.display_name, '') AS display_name,
+               COALESCE(u.disabled, 1) AS user_disabled
+        FROM reservations r
+        LEFT JOIN users_meta u ON u.username = r.username
+        WHERE r.status='completed' AND r.end_ts <= ? AND r.end_ts >= ?
+        ORDER BY r.end_ts DESC, r.id DESC LIMIT 1
+        """,
+        (ts, ts - gap_limit),
+    ).fetchone()
+    if not prev or prev["meta_username"] is None or int(prev["user_disabled"]) != 0:
+        return None
+
+    chain_end_ts, next_res = get_contiguous_chain_end_ts(
+        conn,
+        prev["username"],
+        int(prev["end_ts"]),
+        max_gap_sec=gap_limit,
+        exclude_id=int(prev["id"]),
+    )
+    if (
+        next_res is None
+        or next_res["status"] != "approved"
+        or int(next_res["start_ts"]) <= ts
+        or int(next_res["end_ts"]) <= ts
+        or int(next_res["start_ts"]) - int(prev["end_ts"]) > gap_limit
+    ):
+        return None
+
+    intervening = conn.execute(
+        """
+        SELECT id FROM reservations
+        WHERE username=? AND status IN ('cancelled', 'cancelled_idle')
+          AND start_ts >= ? AND start_ts < ?
+        LIMIT 1
+        """,
+        (prev["username"], int(prev["end_ts"]), int(next_res["start_ts"])),
+    ).fetchone()
+    if intervening:
+        return None
+
+    return {
+        "id": int(next_res["id"]),
+        "prev_id": int(prev["id"]),
+        "next_id": int(next_res["id"]),
+        "username": prev["username"],
+        "display_name": prev["display_name"] or prev["username"],
+        "start_ts": int(prev["start_ts"]),
+        "end_ts": int(chain_end_ts),
+        "bridge_from_ts": int(prev["end_ts"]),
+        "bridge_until_ts": int(next_res["start_ts"]),
+        "next_start_ts": int(next_res["start_ts"]),
+        "next_end_ts": int(next_res["end_ts"]),
+        "chain_end_ts": int(chain_end_ts),
+        "purpose": next_res.get("purpose") or prev.get("purpose") or "",
+        "idle_seconds": int(prev["idle_seconds"] or 0),
+        "warned_5h": int(prev["warned_5h"] or 0),
+        "status": "bridged",
+        "is_bridged": True,
+        "continued_to_id": int(next_res["id"]),
+    }
+
+
+def get_effective_active_reservation(
+    conn: sqlite3.Connection,
+    now: Optional[int] = None,
+    max_gap_sec: int = 300,
+) -> Optional[Dict[str, Any]]:
+    """Return active reservation enriched with chain_end_ts, or bridged continuation if inside a short gap."""
+    ts = int(time.time()) if now is None else int(now)
+    active = get_active_reservation(conn, now=ts)
+    if active is not None:
+        chain_end_ts, next_chained = get_contiguous_chain_end_ts(
+            conn,
+            active["username"],
+            int(active["end_ts"]),
+            max_gap_sec=max_gap_sec,
+            exclude_id=int(active["id"]),
+        )
+        active["chain_end_ts"] = int(chain_end_ts)
+        active["is_bridged"] = False
+        active["continued_to_id"] = int(next_chained["id"]) if next_chained else None
+        return active
+    return get_bridged_continuation(conn, now=ts, max_gap_sec=max_gap_sec)
+
+
 def bump_user_token_version(conn: sqlite3.Connection, username: str) -> None:
     conn.execute(
         "UPDATE users_meta SET token_version = COALESCE(token_version, 1) + 1 WHERE username=?",
