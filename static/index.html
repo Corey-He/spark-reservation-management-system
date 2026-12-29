@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Spark GPU 服务器预约系统</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <!-- 登录页 -->
+  <div id="login-view" class="login-wrap">
+    <div class="login-card">
+      <div class="brand">
+        <span class="dot"></span>
+        <h1>Spark GPU 服务器预约系统</h1>
+      </div>
+      <p class="subtitle">请使用服务器 Linux 账号和密码登录（支持管理员与普通用户）</p>
+      <form id="login-form">
+        <label>用户名</label>
+        <input id="login-user" type="text" placeholder="例如：admin1" autocomplete="username" required />
+        <label>密码</label>
+        <input id="login-pass" type="password" placeholder="请输入系统密码" autocomplete="current-password" required />
+        <div id="login-error" class="error-msg hidden"></div>
+        <button type="submit" class="btn primary full">登录系统</button>
+      </form>
+      <div class="login-tips">
+        <div>• 单重度独占位：<strong>16 核 / 100G 内存 / 独占 GPU</strong></div>
+        <div>• 未预约普通用户：<strong>1 核 / 1G 内存 + 512M Swap / 无 GPU / 连续登录 ≤ 6h</strong></div>
+        <div>• 单用户磁盘配额：<strong>300G</strong>；目录独立 <code>0700</code> 互不可读</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 主界面 -->
+  <div id="app-view" class="hidden">
+    <header class="topbar">
+      <div class="topbar-left">
+        <span class="dot live"></span>
+        <strong>Spark GPU 预约平台</strong>
+        <span class="tag" id="hardware-tag">NVIDIA GPU · 资源管控</span>
+      </div>
+      <div class="topbar-right">
+        <a id="btn-jupyterhub" class="btn ghost sm" href="#" target="_blank" rel="noopener">JupyterHub</a>
+        <span id="whoami-badge" class="user-badge"></span>
+        <button id="btn-logout" class="btn ghost sm">退出登录</button>
+      </div>
+    </header>
+
+    <main class="container">
+      <!-- 状态总览卡片 -->
+      <section class="cards-grid" id="status-cards">
+        <div class="card">
+          <div class="card-label">当前重度占用者</div>
+          <div class="card-value" id="stat-owner">加载中...</div>
+          <div class="card-sub" id="stat-owner-sub">--</div>
+        </div>
+        <div class="card">
+          <div class="card-label">GPU 实时状态 & 空闲计时</div>
+          <div class="card-value" id="stat-gpu">--</div>
+          <div class="card-sub" id="stat-gpu-sub">--</div>
+        </div>
+        <div class="card">
+          <div class="card-label">我的预约配额（48H 上限）</div>
+          <div class="card-value" id="stat-budget">--</div>
+          <div class="card-sub" id="stat-budget-sub">--</div>
+        </div>
+        <div class="card">
+          <div class="card-label">我的磁盘配额 / 系统内存</div>
+          <div class="card-value" id="stat-disk">--</div>
+          <div class="card-sub" id="stat-sys-sub">--</div>
+        </div>
+      </section>
+
+      <!-- 导航标签 -->
+      <nav class="tabs">
+        <button class="tab active" data-tab="calendar">日历与预约</button>
+        <button class="tab" data-tab="mine">我的预约</button>
+        <button class="tab hidden" id="tab-btn-admin" data-tab="admin">管理员后台 <span id="pending-badge" class="pill hidden">0</span></button>
+      </nav>
+
+      <!-- Tab: 日历与预约 -->
+      <section id="tab-calendar" class="tab-panel">
+        <div class="split-layout">
+          <div class="panel">
+            <div class="panel-head">
+              <h2>未来 7 天占用日历</h2>
+              <div class="cal-nav">
+                <button class="btn ghost sm" id="cal-prev">← 上一周</button>
+                <span id="cal-range" class="muted"></span>
+                <button class="btn ghost sm" id="cal-next">下一周 →</button>
+                <button class="btn ghost sm" id="cal-refresh">刷新</button>
+              </div>
+            </div>
+            <div class="legend">
+              <span class="leg"><i class="sw active"></i>进行中</span>
+              <span class="leg"><i class="sw approved"></i>已预约</span>
+              <span class="leg"><i class="sw pending"></i>待管理员审批</span>
+              <span class="leg"><i class="sw idle"></i>空闲取消</span>
+            </div>
+            <div id="calendar-list" class="calendar-grid"></div>
+          </div>
+
+          <div class="panel booking-box">
+            <h2>提交新预约</h2>
+            <p class="muted sm-text">同一时段仅允许 1 位重度预约者独占 GPU；普通用户合计在约时长 ≤ 48H 自动生效，超过 48H 需经两次确认后提交管理员审批。</p>
+            <form id="book-form">
+              <label>开始时间</label>
+              <input id="book-start" type="datetime-local" required />
+              <label>结束时间</label>
+              <input id="book-end" type="datetime-local" required />
+              <div class="quick-btns">
+                <button type="button" class="btn ghost xs" data-dur="2">+2小时</button>
+                <button type="button" class="btn ghost xs" data-dur="6">+6小时</button>
+                <button type="button" class="btn ghost xs" data-dur="12">+12小时</button>
+                <button type="button" class="btn ghost xs" data-dur="24">+24小时</button>
+                <button type="button" class="btn ghost xs" data-dur="48">+48小时</button>
+              </div>
+              <label>用途备注（超 48H 请写明加时原因）</label>
+              <textarea id="book-purpose" rows="3" placeholder="例如：模型训练 / 科学计算 / 批量数据处理"></textarea>
+              <div id="book-duration-preview" class="muted sm-text"></div>
+              <div id="book-msg" class="msg-box hidden"></div>
+              <button type="submit" class="btn primary full">提交预约</button>
+            </form>
+            <div class="rules-mini">
+              <div>• GPU 连续空闲满 <strong>5 小时</strong>预警，满 <strong>6 小时</strong>自动取消并硬回收</div>
+              <div>• 预约生效后为<strong>混合模式</strong>：可用 <code>sbatch</code>/<code>srun</code> 脱机提交作业，也可直接交互用 GPU</div>
+              <div>• 预约到期/取消时同步执行 <code>scancel</code> 清理全部作业并严格硬回收资源</div>
+              <div>• 非预约普通用户连续登录最多 <strong>6 小时</strong>，超时清退全部程序</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel mt-16">
+          <div class="panel-head">
+            <h2>当前 Slurm 作业队列（仅当前有效预约者可提交）</h2>
+            <span class="muted sm-text">历史账单可用 <code>sacct</code> 查询</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>JobID</th><th>用户</th><th>作业名</th><th>状态</th><th>已运行 / 上限</th><th>CPU / 内存 / GPU</th><th>节点 / 排队原因</th>
+                </tr>
+              </thead>
+              <tbody id="slurm-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab: 我的预约 -->
+      <section id="tab-mine" class="tab-panel hidden">
+        <div class="panel">
+          <div class="panel-head">
+            <h2>我的预约记录</h2>
+            <button class="btn ghost sm" id="mine-refresh">刷新</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>ID</th><th>开始时间</th><th>结束时间</th><th>时长</th><th>状态</th><th>用途/说明</th><th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="mine-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab: 管理员后台 -->
+      <section id="tab-admin" class="tab-panel hidden">
+        <div class="panel">
+          <div class="panel-head">
+            <h2>待审批超 48H 申请</h2>
+            <button class="btn ghost sm" id="admin-refresh">刷新全部</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>ID</th><th>申请人</th><th>开始时间</th><th>结束时间</th><th>时长</th><th>原因备注</th><th>审批操作</th>
+                </tr>
+              </thead>
+              <tbody id="pending-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="panel mt-16">
+          <div class="panel-head">
+            <h2>账号与权限管理（目录严格隔离 0700）</h2>
+            <button class="btn primary sm" id="btn-open-create-user">+ 新建隔离普通用户账号</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>用户名</th><th>UID</th><th>角色</th><th>当前配额状态</th><th>磁盘已用/配额</th><th>在约时长</th><th>非预约在线</th><th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="users-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="split-layout mt-16">
+          <div class="panel">
+            <div class="panel-head">
+              <h2>钉钉通知预留接口</h2>
+              <button class="btn ghost sm" id="btn-test-dingtalk">发送测试记录</button>
+            </div>
+            <div id="dingtalk-status" class="muted sm-text mb-8"></div>
+            <div class="table-wrap max-h">
+              <table>
+                <thead>
+                  <tr><th>时间</th><th>事件</th><th>目标</th><th>状态</th><th>标题</th></tr>
+                </thead>
+                <tbody id="notif-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <h2>审计日志</h2>
+            </div>
+            <div class="table-wrap max-h">
+              <table>
+                <thead>
+                  <tr><th>时间</th><th>操作人</th><th>动作</th><th>目标</th><th>详情</th></tr>
+                </thead>
+                <tbody id="audit-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- 第一次确认弹窗（超 48H） -->
+  <div id="modal-confirm1" class="modal-backdrop hidden">
+    <div class="modal">
+      <h3>⚠ 超出 48 小时预约上限（第 1/2 次确认）</h3>
+      <div id="confirm1-body" class="modal-body"></div>
+      <div class="modal-actions">
+        <button class="btn ghost" id="confirm1-cancel">返回修改</button>
+        <button class="btn warn" id="confirm1-ok">我已了解，继续申请加时</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 第二次确认弹窗（提交管理员审批） -->
+  <div id="modal-confirm2" class="modal-backdrop hidden">
+    <div class="modal">
+      <h3>确认提交给管理员审批（第 2/2 次确认）</h3>
+      <div id="confirm2-body" class="modal-body"></div>
+      <div class="modal-actions">
+        <button class="btn ghost" id="confirm2-cancel">取消提交</button>
+        <button class="btn primary" id="confirm2-ok">确认提交并标记为“待管理员审批”</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 新建隔离用户弹窗 -->
+  <div id="modal-create-user" class="modal-backdrop hidden">
+    <div class="modal">
+      <h3>新建隔离普通用户账号</h3>
+      <p class="muted sm-text">自动创建私有组、<code>/home/用户名</code> 权限 <code>0700</code>（互不可读）、无 sudo/docker、默认 1核/1G/512M Swap 与 300G 磁盘配额。</p>
+      <form id="create-user-form">
+        <label>用户名（小写字母开头，字母/数字/_/-）</label>
+        <input id="nu-username" type="text" required placeholder="例如：alice" />
+        <label>初始密码（至少 6 位）</label>
+        <input id="nu-password" type="password" required minlength="6" />
+        <label>备注姓名（可选）</label>
+        <input id="nu-display" type="text" placeholder="例如：示例用户" />
+        <label>磁盘配额（GB）</label>
+        <input id="nu-quota" type="number" value="300" min="1" max="3500" required />
+        <label>钉钉手机号（预留，可选）</label>
+        <input id="nu-mobile" type="text" placeholder="用于后期 @ 提醒" />
+        <label class="checkbox-row">
+          <input id="nu-force-pw" type="checkbox" /> 要求首次 SSH 登录强制修改密码
+        </label>
+        <div id="nu-error" class="error-msg hidden"></div>
+        <div class="modal-actions">
+          <button type="button" class="btn ghost" id="nu-cancel">取消</button>
+          <button type="submit" class="btn primary">创建账号</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

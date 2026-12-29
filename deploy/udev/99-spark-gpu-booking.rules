@@ -1,0 +1,5 @@
+KERNEL=="nvidia0", MODE="0600", OWNER="root", GROUP="root"
+KERNEL=="nvidiactl", MODE="0600", OWNER="root", GROUP="root"
+KERNEL=="nvidia-uvm", MODE="0600", OWNER="root", GROUP="root"
+KERNEL=="nvidia-uvm-tools", MODE="0600", OWNER="root", GROUP="root"
+KERNEL=="nvidia-modeset", MODE="0600", OWNER="root", GROUP="root"

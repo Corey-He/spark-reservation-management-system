@@ -1,0 +1,20 @@
+[Unit]
+Description=spark-booking resource enforcer and GPU idle monitor
+After=network.target nvidia-persistenced.service
+Before=display-manager.service gdm.service
+Wants=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/spark-booking
+ExecStartPre=-/opt/spark-booking/venv/bin/python -c "import sys; sys.path.insert(0, '/opt/spark-booking'); from common.sysops import apply_gpu_acls; apply_gpu_acls(None)"
+ExecStart=/opt/spark-booking/venv/bin/python /opt/spark-booking/enforcer/daemon.py
+Restart=always
+RestartSec=3
+CPUWeight=500
+MemoryMax=512M
+OOMScoreAdjust=-800
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

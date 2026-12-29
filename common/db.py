@@ -1,0 +1,388 @@
+import pwd
+import sqlite3
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+from common.config import get_db_path
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS users_meta (
+    username TEXT PRIMARY KEY,
+    uid INTEGER NOT NULL,
+    role TEXT NOT NULL CHECK(role IN ('admin', 'user')) DEFAULT 'user',
+    display_name TEXT NOT NULL DEFAULT '',
+    disk_quota_gb INTEGER NOT NULL DEFAULT 300,
+    disabled INTEGER NOT NULL DEFAULT 0,
+    dingtalk_mobile TEXT NOT NULL DEFAULT '',
+    created_by TEXT NOT NULL DEFAULT 'system',
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS reservations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT NOT NULL,
+    start_ts INTEGER NOT NULL,
+    end_ts INTEGER NOT NULL,
+    purpose TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL CHECK(status IN (
+        'pending_approval', 'approved', 'active',
+        'completed', 'cancelled', 'cancelled_idle', 'rejected'
+    )),
+    requires_over48h INTEGER NOT NULL DEFAULT 0,
+    approved_by TEXT,
+    reject_reason TEXT NOT NULL DEFAULT '',
+    idle_seconds INTEGER NOT NULL DEFAULT 0,
+    warned_5h INTEGER NOT NULL DEFAULT 0,
+    warned_pre_start INTEGER NOT NULL DEFAULT 0,
+    warned_pre_end INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_res_status_time ON reservations(status, start_ts, end_ts);
+CREATE INDEX IF NOT EXISTS idx_res_user ON reservations(username);
+
+CREATE TABLE IF NOT EXISTS unbooked_sessions (
+    username TEXT PRIMARY KEY,
+    first_seen_ts INTEGER NOT NULL,
+    warned_5h30m INTEGER NOT NULL DEFAULT 0,
+    last_seen_ts INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts INTEGER NOT NULL,
+    actor TEXT NOT NULL,
+    action TEXT NOT NULL,
+    target TEXT NOT NULL DEFAULT '',
+    detail TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS notification_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts INTEGER NOT NULL,
+    event_type TEXT NOT NULL,
+    target_user TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL,
+    content TEXT NOT NULL,
+    channel TEXT NOT NULL DEFAULT 'dingtalk',
+    sent INTEGER NOT NULL DEFAULT 0,
+    response TEXT NOT NULL DEFAULT ''
+);
+"""
+
+NON_LOGIN_SHELL_NAMES = {"nologin", "false", "sync", "halt", "shutdown"}
+EXCLUDED_SYSTEM_USERS = {"nobody", "slurm", "munge"}
+
+
+def get_conn() -> sqlite3.Connection:
+    db_path = get_db_path()
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path), timeout=15.0, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA busy_timeout=10000;")
+    conn.execute("PRAGMA foreign_keys=ON;")
+    return conn
+
+
+@contextmanager
+def db_session(immediate: bool = False) -> Iterable[sqlite3.Connection]:
+    conn = get_conn()
+    try:
+        conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+        yield conn
+        if conn.in_transaction:
+            conn.execute("COMMIT")
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+
+
+def _is_human_user(entry: pwd.struct_passwd) -> bool:
+    shell_name = Path(entry.pw_shell or "").name
+    return (
+        1000 <= entry.pw_uid < 60000
+        and entry.pw_name not in EXCLUDED_SYSTEM_USERS
+        and shell_name not in NON_LOGIN_SHELL_NAMES
+    )
+
+
+def upsert_user_meta(
+    conn: sqlite3.Connection,
+    username: str,
+    uid: int,
+    role: str = "user",
+    display_name: Optional[str] = None,
+    disk_quota_gb: int = 300,
+    dingtalk_mobile: str = "",
+    created_by: str = "system",
+    now: Optional[int] = None,
+) -> None:
+    ts = int(time.time()) if now is None else int(now)
+    disp = (display_name if display_name is not None else username).strip()[:64] or username
+    conn.execute(
+        """
+        INSERT INTO users_meta
+        (username, uid, role, display_name, disk_quota_gb, disabled, dingtalk_mobile, created_by, created_at)
+        VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)
+        ON CONFLICT(username) DO UPDATE SET
+            uid = excluded.uid,
+            role = excluded.role,
+            display_name = excluded.display_name,
+            disk_quota_gb = excluded.disk_quota_gb,
+            disabled = 0,
+            dingtalk_mobile = excluded.dingtalk_mobile,
+            created_by = excluded.created_by
+        """,
+        (username, int(uid), role, disp, int(disk_quota_gb), dingtalk_mobile.strip()[:32], created_by, ts),
+    )
+
+
+def init_db(cfg: Dict[str, Any]) -> None:
+    initial_admins = set(cfg.get("policy", {}).get("initial_admins", ["admin"]))
+    default_quota = int(cfg.get("quotas", {}).get("default_disk_quota_gb", 300))
+    now = int(time.time())
+    conn = get_conn()
+    try:
+        conn.executescript(SCHEMA_SQL)
+    finally:
+        conn.close()
+
+    with db_session(immediate=True) as conn:
+        # Sync human Linux accounts into users_meta without clobbering existing roles
+        existing_rows = {
+            r["username"]: dict(r)
+            for r in conn.execute("SELECT * FROM users_meta").fetchall()
+        }
+        human_users = [entry for entry in pwd.getpwall() if _is_human_user(entry)]
+        for entry in human_users:
+            if entry.pw_name not in existing_rows:
+                role = "admin" if entry.pw_name in initial_admins else "user"
+                conn.execute(
+                    """
+                    INSERT INTO users_meta
+                    (username, uid, role, display_name, disk_quota_gb, disabled, dingtalk_mobile, created_by, created_at)
+                    VALUES (?, ?, ?, ?, ?, 0, '', 'system', ?)
+                    ON CONFLICT(username) DO NOTHING
+                    """,
+                    (entry.pw_name, entry.pw_uid, role, entry.pw_name, default_quota, now),
+                )
+            elif existing_rows[entry.pw_name]["uid"] != entry.pw_uid:
+                conn.execute(
+                    "UPDATE users_meta SET uid=? WHERE username=?",
+                    (entry.pw_uid, entry.pw_name),
+                )
+        # Guarantee at least one admin exists
+        admin_cnt = conn.execute(
+            "SELECT COUNT(*) AS c FROM users_meta WHERE role='admin' AND disabled=0"
+        ).fetchone()["c"]
+        if admin_cnt == 0:
+            for uname in sorted(initial_admins):
+                row = conn.execute(
+                    "SELECT username FROM users_meta WHERE username=?", (uname,)
+                ).fetchone()
+                if row:
+                    conn.execute(
+                        "UPDATE users_meta SET role='admin', disabled=0 WHERE username=?",
+                        (uname,),
+                    )
+
+
+def log_audit(conn: sqlite3.Connection, actor: str, action: str, target: str = "", detail: str = "") -> None:
+    conn.execute(
+        "INSERT INTO audit_logs (ts, actor, action, target, detail) VALUES (?, ?, ?, ?, ?)",
+        (int(time.time()), actor, action, target, detail),
+    )
+
+
+def calc_user_booked_seconds(conn: sqlite3.Connection, username: str, now: Optional[int] = None) -> int:
+    if now is None:
+        now = int(time.time())
+    rows = conn.execute(
+        """
+        SELECT start_ts, end_ts, status FROM reservations
+        WHERE username=?
+          AND status IN ('active', 'approved', 'pending_approval')
+          AND end_ts > ?
+        """,
+        (username, now),
+    ).fetchall()
+    total = 0
+    for r in rows:
+        effective_start = max(int(r["start_ts"]), now)
+        total += max(0, int(r["end_ts"]) - effective_start)
+    return total
+
+
+def complete_expired_active(conn: sqlite3.Connection, now: Optional[int] = None) -> List[Dict[str, Any]]:
+    ts = int(time.time()) if now is None else int(now)
+    rows = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT * FROM reservations WHERE status='active' AND end_ts <= ?",
+            (ts,),
+        ).fetchall()
+    ]
+    for r in rows:
+        conn.execute(
+            "UPDATE reservations SET status='completed', updated_at=? WHERE id=?",
+            (ts, r["id"]),
+        )
+        log_audit(conn, "system", "booking_expired", r["username"], f"res#{r['id']}")
+    return rows
+
+
+def cancel_user_reservations(
+    conn: sqlite3.Connection,
+    username: str,
+    actor: str,
+    reason: str,
+    now: Optional[int] = None,
+) -> bool:
+    """Cancel active/approved reservations and reject pending requests for a user."""
+    ts = int(time.time()) if now is None else int(now)
+    rows = conn.execute(
+        """
+        SELECT id, status FROM reservations
+        WHERE username=? AND status IN ('active', 'approved', 'pending_approval')
+        """,
+        (username,),
+    ).fetchall()
+    was_active = False
+    for r in rows:
+        if r["status"] == "pending_approval":
+            conn.execute(
+                "UPDATE reservations SET status='rejected', approved_by=?, reject_reason=?, updated_at=? WHERE id=?",
+                (actor, reason[:200], ts, r["id"]),
+            )
+            log_audit(conn, actor, "reservation_reject", f"res#{r['id']}", f"owner={username} reason={reason}")
+        else:
+            if r["status"] == "active":
+                was_active = True
+            conn.execute(
+                "UPDATE reservations SET status='cancelled', updated_at=? WHERE id=?",
+                (ts, r["id"]),
+            )
+            log_audit(
+                conn,
+                actor,
+                "reservation_cancel",
+                f"res#{r['id']}",
+                f"owner={username} was_active={r['status'] == 'active'} reason={reason}",
+            )
+    return was_active
+
+
+def find_slot_conflict(
+    conn: sqlite3.Connection,
+    start_ts: int,
+    end_ts: int,
+    exclude_id: Optional[int] = None,
+    now: Optional[int] = None,
+) -> Optional[Dict[str, Any]]:
+    sql = """
+        SELECT id, username, start_ts, end_ts, status FROM reservations
+        WHERE status IN ('approved', 'active')
+          AND start_ts < ?
+          AND end_ts > ?
+    """
+    params: List[Any] = [end_ts, start_ts]
+    if now is not None:
+        sql += " AND end_ts > ?"
+        params.append(now)
+    if exclude_id is not None:
+        sql += " AND id != ?"
+        params.append(exclude_id)
+    sql += " ORDER BY start_ts ASC LIMIT 1"
+    row = conn.execute(sql, params).fetchone()
+    return dict(row) if row else None
+
+
+def find_user_pending_overlap(
+    conn: sqlite3.Connection,
+    username: str,
+    start_ts: int,
+    end_ts: int,
+    now: int,
+) -> Optional[Dict[str, Any]]:
+    row = conn.execute(
+        """
+        SELECT id, username, start_ts, end_ts, status FROM reservations
+        WHERE username=?
+          AND status='pending_approval'
+          AND end_ts > ?
+          AND start_ts < ?
+          AND end_ts > ?
+        ORDER BY start_ts ASC LIMIT 1
+        """,
+        (username, now, end_ts, start_ts),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def list_admins(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT * FROM users_meta WHERE role='admin' AND disabled=0 ORDER BY username"
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_user_meta(conn: sqlite3.Connection, username: str) -> Optional[Dict[str, Any]]:
+    row = conn.execute("SELECT * FROM users_meta WHERE username=?", (username,)).fetchone()
+    return dict(row) if row else None
+
+
+def get_active_reservation(conn: sqlite3.Connection, now: Optional[int] = None) -> Optional[Dict[str, Any]]:
+    if now is not None:
+        row = conn.execute(
+            "SELECT * FROM reservations WHERE status='active' AND end_ts > ? ORDER BY start_ts ASC LIMIT 1",
+            (now,),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT * FROM reservations WHERE status='active' ORDER BY start_ts ASC LIMIT 1"
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def sync_existing_human_users(conn: sqlite3.Connection, default_quota_gb: int = 300) -> Tuple[int, int]:
+    """Ensure users_meta matches /etc/passwd for real human login accounts (excludes system accounts like slurm/munge)."""
+    now = int(time.time())
+    passwd_map = {
+        e.pw_name: e.pw_uid
+        for e in pwd.getpwall()
+        if _is_human_user(e)
+    }
+    meta_rows = {
+        r["username"]: r["uid"]
+        for r in conn.execute("SELECT username, uid FROM users_meta").fetchall()
+    }
+    added = 0
+    removed = 0
+    for uname, uid in passwd_map.items():
+        if uname not in meta_rows:
+            conn.execute(
+                """
+                INSERT INTO users_meta
+                (username, uid, role, display_name, disk_quota_gb, disabled, dingtalk_mobile, created_by, created_at)
+                VALUES (?, ?, 'user', ?, ?, 0, '', 'sync', ?)
+                ON CONFLICT(username) DO NOTHING
+                """,
+                (uname, uid, uname, default_quota_gb, now),
+            )
+            added += 1
+        elif meta_rows[uname] != uid:
+            conn.execute("UPDATE users_meta SET uid=? WHERE username=?", (uid, uname))
+    for uname in list(meta_rows.keys()):
+        if uname not in passwd_map:
+            cancel_user_reservations(conn, uname, "system", "系统账号已删除", now)
+            conn.execute("DELETE FROM users_meta WHERE username=?", (uname,))
+            conn.execute("DELETE FROM unbooked_sessions WHERE username=?", (uname,))
+            removed += 1
+    return added, removed

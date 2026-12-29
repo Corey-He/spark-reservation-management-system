@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+venv/
+.venv/
+
+# Secrets & local runtime configs
+config/config.yaml
+config/slurm/slurmdbd.conf
+session.key
+slurm-db.pass
+.env
+*.pem
+*.key
+
+# Databases & logs
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.tar.gz
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

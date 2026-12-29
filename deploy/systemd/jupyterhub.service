@@ -1,0 +1,19 @@
+[Unit]
+Description=JupyterHub unified server integrated with spark-booking user slices
+After=network.target spark-booking-web.service
+Wants=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/var/lib/jupyterhub
+ExecStart=/opt/conda/envs/jupyterhub/bin/jupyterhub -f /etc/jupyterhub/jupyterhub_config.py
+Restart=always
+RestartSec=5
+CPUWeight=400
+MemoryMax=1G
+OOMScoreAdjust=-750
+Environment=PYTHONUNBUFFERED=1
+Environment="PATH=/opt/conda/envs/jupyterhub/bin:/opt/conda/condabin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+[Install]
+WantedBy=multi-user.target

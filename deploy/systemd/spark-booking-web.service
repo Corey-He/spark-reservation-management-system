@@ -1,0 +1,20 @@
+[Unit]
+Description=spark-booking FastAPI web reservation portal
+After=network.target spark-booking-enforcer.service
+Wants=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/spark-booking
+ExecStart=/opt/spark-booking/venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8080 --workers 1
+Restart=always
+RestartSec=3
+CPUWeight=500
+CPUQuota=100%
+MemoryLow=256M
+MemoryMax=1G
+OOMScoreAdjust=-800
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,130 @@
+import copy
+import os
+import threading
+from pathlib import Path
+from typing import Any, Dict, Optional, Tuple
+
+import yaml
+
+CONFIG_PATH = Path(os.environ.get("SPARK_BOOKING_CONFIG", "/etc/spark-booking/config.yaml"))
+SESSION_KEY_PATH = Path(os.environ.get("SPARK_BOOKING_SESSION_KEY", "/etc/spark-booking/session.key"))
+DB_PATH = Path(os.environ.get("SPARK_BOOKING_DB", "/var/lib/spark-booking/booking.db"))
+RUN_DIR = Path(os.environ.get("SPARK_BOOKING_RUN_DIR", "/run/spark-booking"))
+STATUS_JSON_PATH = RUN_DIR / "status.json"
+ENFORCER_PID_PATH = RUN_DIR / "enforcer.pid"
+SLURM_STATE_PATH = RUN_DIR / "slurm_active.env"
+
+_CFG_LOCK = threading.Lock()
+_CFG_CACHE: Optional[Tuple[str, Optional[int], Dict[str, Any]]] = None
+_KEY_LOCK = threading.Lock()
+_KEY_CACHE: Optional[Tuple[str, Optional[int], bytes]] = None
+
+
+def get_config_path() -> Path:
+    return Path(os.environ.get("SPARK_BOOKING_CONFIG", str(CONFIG_PATH)))
+
+
+def get_session_key_path() -> Path:
+    return Path(os.environ.get("SPARK_BOOKING_SESSION_KEY", str(SESSION_KEY_PATH)))
+
+
+def get_db_path() -> Path:
+    return Path(os.environ.get("SPARK_BOOKING_DB", str(DB_PATH)))
+
+
+def get_run_dir() -> Path:
+    return Path(os.environ.get("SPARK_BOOKING_RUN_DIR", str(RUN_DIR)))
+
+
+def get_status_json_path() -> Path:
+    override = os.environ.get("SPARK_BOOKING_STATUS_JSON")
+    if override:
+        return Path(override)
+    return get_run_dir() / "status.json"
+
+
+def get_enforcer_pid_path() -> Path:
+    override = os.environ.get("SPARK_BOOKING_ENFORCER_PID")
+    if override:
+        return Path(override)
+    return get_run_dir() / "enforcer.pid"
+
+
+def get_slurm_state_path() -> Path:
+    override = os.environ.get("SPARK_BOOKING_SLURM_STATE")
+    if override:
+        return Path(override)
+    return get_run_dir() / "slurm_active.env"
+
+
+def get_config_mtime_ns() -> Optional[int]:
+    path = get_config_path()
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return None
+
+
+def load_config(force_reload: bool = False) -> Dict[str, Any]:
+    global _CFG_CACHE
+    path = get_config_path()
+    path_str = str(path)
+    try:
+        mtime_ns: Optional[int] = path.stat().st_mtime_ns
+    except OSError:
+        mtime_ns = None
+
+    with _CFG_LOCK:
+        if (
+            not force_reload
+            and _CFG_CACHE is not None
+            and _CFG_CACHE[0] == path_str
+            and _CFG_CACHE[1] == mtime_ns
+        ):
+            return copy.deepcopy(_CFG_CACHE[2])
+        with path.open("r", encoding="utf-8") as f:
+            data = yaml.safe_load(f) or {}
+        _CFG_CACHE = (path_str, mtime_ns, copy.deepcopy(data))
+        return copy.deepcopy(data)
+
+
+def load_session_key() -> bytes:
+    global _KEY_CACHE
+    path = get_session_key_path()
+    path_str = str(path)
+    try:
+        mtime_ns: Optional[int] = path.stat().st_mtime_ns
+    except OSError:
+        mtime_ns = None
+
+    with _KEY_LOCK:
+        if (
+            _KEY_CACHE is not None
+            and _KEY_CACHE[0] == path_str
+            and _KEY_CACHE[1] == mtime_ns
+        ):
+            return _KEY_CACHE[2]
+        key_bytes: Optional[bytes] = None
+        if mtime_ns is not None:
+            raw = path.read_text(encoding="utf-8").strip()
+            if raw:
+                key_bytes = raw.encode("utf-8")
+        if key_bytes is None:
+            key_bytes = os.environ.get("SPARK_BOOKING_SECRET", "fallback-dev-secret-change-me").encode("utf-8")
+        _KEY_CACHE = (path_str, mtime_ns, key_bytes)
+        return key_bytes
+
+
+def get_web_public_url(cfg: Dict[str, Any]) -> str:
+    web = (cfg or {}).get("web", {}) or {}
+    public_url = str(web.get("public_url") or "").strip()
+    if public_url:
+        return public_url
+    port = int(web.get("port", 8080))
+    return f"http://127.0.0.1:{port}"
+
+
+def get_slurm_default_account(cfg: Dict[str, Any]) -> str:
+    slurm_cfg = (cfg or {}).get("slurm", {}) or {}
+    acct = str(slurm_cfg.get("default_account") or "users").strip()
+    return acct or "users"

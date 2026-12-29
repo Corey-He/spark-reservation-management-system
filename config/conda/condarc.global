@@ -1,0 +1,10 @@
+channels:
+  - conda-forge
+channel_priority: flexible
+auto_activate_base: false
+envs_dirs:
+  - ~/.conda/envs
+  - /opt/conda/envs
+pkgs_dirs:
+  - ~/.conda/pkgs
+  - /opt/conda/pkgs

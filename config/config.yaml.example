@@ -1,0 +1,64 @@
+# spark-booking 配置文件模板
+# 部署时复制为 /etc/spark-booking/config.yaml（建议权限 0600 root:root）
+
+web:
+  host: "0.0.0.0"
+  port: 8080
+  public_url: "http://your-server-ip:8080"
+  session_ttl_hours: 24
+
+quotas:
+  # 当前有效预约者（单重度独占位）
+  booked:
+    cpu_quota: "1600%"
+    cpu_weight: 300
+    memory_high: "95G"
+    memory_max: "100G"
+    memory_swap_max: "4G"
+  # 未预约管理员豁免配额
+  admin_unbooked:
+    cpu_quota: "200%"
+    cpu_weight: 100
+    memory_high: "3600M"
+    memory_max: "4G"
+    memory_swap_max: "1G"
+  # 未预约普通用户受限配额
+  user_unbooked:
+    cpu_quota: "100%"
+    cpu_weight: 30
+    memory_high: "900M"
+    memory_max: "1G"
+    memory_swap_max: "512M"
+  # 单用户 ext4 磁盘配额（GB）
+  default_disk_quota_gb: 300
+  disk_soft_ratio: 0.95
+  disk_mount: "/"
+
+policy:
+  max_booking_hours_normal: 48
+  min_booking_minutes: 15
+  gpu_idle_warn_minutes: 300      # 5 小时预警
+  gpu_idle_cancel_minutes: 360    # 6 小时自动取消并硬回收
+  gpu_idle_util_threshold: 5
+  unbooked_login_warn_minutes: 330 # 5.5 小时预警
+  unbooked_login_max_minutes: 360  # 6 小时清退登录并清理所有程序
+  pre_start_remind_minutes: 10
+  pre_end_remind_minutes: 15
+  poll_interval_seconds: 30
+  # 请替换为目标服务器上实际的初始管理员 Linux 用户名
+  initial_admins:
+    - "admin1"
+    - "admin2"
+
+slurm:
+  # slurmdbd 中用于托管用户的默认账户名（如现有环境使用 lab，请改为 lab）
+  default_account: "users"
+
+# 钉钉机器人通知（默认关闭，填入 webhook_url 与加签 secret 后启用）
+notifications:
+  enabled: false
+  dingtalk:
+    enabled: false
+    webhook_url: ""
+    secret: ""
+    at_mobiles: {}

@@ -1,0 +1,143 @@
+#!/opt/spark-booking/venv/bin/python
+import argparse
+import getpass
+import os
+import sys
+import time
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
+
+from common.config import get_slurm_default_account, get_status_json_path, load_config
+from common.db import db_session, get_user_meta, init_db, list_admins, log_audit, upsert_user_meta
+from common.sysops import (
+    apply_slice_limits,
+    create_linux_user,
+    ensure_slurm_account_user,
+    set_disk_quota,
+    trigger_enforcer_sync,
+)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="spark-booking 管理命令行工具")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("status", help="查看当前服务器预约与 GPU 状态")
+    sub.add_parser("sync", help="立即唤醒守护进程同步资源配额和 GPU 权限")
+
+    p_cu = sub.add_parser("create-user", help="创建隔离的普通用户账号（独立 0700 目录 + 磁盘配额）")
+    p_cu.add_argument("username")
+    p_cu.add_argument("--password", default="")
+    p_cu.add_argument("--quota-gb", type=int, default=300)
+    p_cu.add_argument("--force-change-pw", action="store_true")
+
+    p_sa = sub.add_parser("set-admin", help="设置管理员权限")
+    p_sa.add_argument("username")
+    p_sa.add_argument("role", choices=["admin", "user"])
+
+    p_sq = sub.add_parser("set-quota", help="设置用户磁盘配额 (GB)")
+    p_sq.add_argument("username")
+    p_sq.add_argument("quota_gb", type=int)
+
+    args = parser.parse_args()
+
+    if args.cmd == "status":
+        status_path = get_status_json_path()
+        if status_path.exists():
+            print(status_path.read_text(encoding="utf-8"))
+        else:
+            print("状态文件尚未生成")
+        return
+
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        print(f"此命令（{args.cmd}）需要 root 权限，请使用 sudo spark-booking-cli {args.cmd}", file=sys.stderr)
+        sys.exit(1)
+
+    cfg = load_config()
+    init_db(cfg)
+    slurm_acct = get_slurm_default_account(cfg)
+
+    if args.cmd == "sync":
+        ok = trigger_enforcer_sync()
+        print("已发送同步信号" if ok else "未找到运行中的 enforcer 进程")
+    elif args.cmd == "create-user":
+        pw = args.password or getpass.getpass("请输入初始密码: ")
+        quotas = cfg.get("quotas", {})
+        ok, msg, uid = create_linux_user(
+            args.username,
+            pw,
+            disk_quota_gb=args.quota_gb,
+            disk_soft_ratio=float(quotas.get("disk_soft_ratio", 0.95)),
+            mount=str(quotas.get("disk_mount", "/")),
+            force_change_pw=args.force_change_pw,
+            slurm_default_account=slurm_acct,
+        )
+        if not ok or uid is None:
+            print(f"失败: {msg}", file=sys.stderr)
+            sys.exit(1)
+        with db_session(immediate=True) as conn:
+            upsert_user_meta(
+                conn=conn,
+                username=args.username,
+                uid=int(uid),
+                role="user",
+                display_name=args.username,
+                disk_quota_gb=args.quota_gb,
+                created_by="cli",
+                now=int(time.time()),
+            )
+            log_audit(conn, "cli", "user_create", args.username, f"uid={uid} quota={args.quota_gb}G")
+        apply_slice_limits(int(uid), quotas["user_unbooked"])
+        trigger_enforcer_sync()
+        print(f"成功创建用户 {args.username} (uid={uid}, 磁盘配额={args.quota_gb}G, /home/{args.username} 0700)")
+        if msg and msg != "ok":
+            print(f"警告: {msg}", file=sys.stderr)
+    elif args.cmd == "set-admin":
+        with db_session(immediate=True) as conn:
+            u = get_user_meta(conn, args.username)
+            if not u:
+                print("用户不存在", file=sys.stderr)
+                sys.exit(1)
+            if u["role"] == "admin" and args.role == "user":
+                admins = list_admins(conn)
+                if len(admins) <= 1 and admins[0]["username"] == args.username:
+                    print("不能移除最后一名管理员", file=sys.stderr)
+                    sys.exit(1)
+            conn.execute("UPDATE users_meta SET role=? WHERE username=?", (args.role, args.username))
+            log_audit(conn, "cli", "user_role_change", args.username, f"{u['role']} -> {args.role}")
+        ok_sl, msg_sl = ensure_slurm_account_user(
+            args.username,
+            is_admin=(args.role == "admin"),
+            default_account=slurm_acct,
+        )
+        if not ok_sl:
+            print(f"警告: Slurm 记账同步失败: {msg_sl}", file=sys.stderr)
+        trigger_enforcer_sync()
+        print(f"已更新 {args.username} 角色为 {args.role}")
+    elif args.cmd == "set-quota":
+        with db_session() as conn:
+            u = get_user_meta(conn, args.username)
+            if not u:
+                print("用户不存在（仅支持托管账号）", file=sys.stderr)
+                sys.exit(1)
+        quotas = cfg.get("quotas", {})
+        ok, msg = set_disk_quota(
+            args.username,
+            args.quota_gb,
+            soft_ratio=float(quotas.get("disk_soft_ratio", 0.95)),
+            mount=str(quotas.get("disk_mount", "/")),
+        )
+        if not ok:
+            print(f"失败: {msg}", file=sys.stderr)
+            sys.exit(1)
+        with db_session(immediate=True) as conn:
+            conn.execute("UPDATE users_meta SET disk_quota_gb=? WHERE username=?", (args.quota_gb, args.username))
+            log_audit(conn, "cli", "user_disk_quota_update", args.username, f"{args.quota_gb}G")
+        print(f"已更新 {args.username} 磁盘配额为 {args.quota_gb}G")
+
+
+if __name__ == "__main__":
+    main()

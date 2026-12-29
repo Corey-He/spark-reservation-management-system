@@ -1,0 +1,11 @@
+#!/bin/sh
+# spark-booking: grant display-only /dev/nvidia* ACL to logging-in seat0 user before Xorg starts
+TARGET_USER="${USER:-${LOGIN:-}}"
+if [ -n "${TARGET_USER}" ] && [ "${TARGET_USER}" != "root" ] && [ -x /usr/bin/setfacl ]; then
+    for dev in /dev/nvidia0 /dev/nvidiactl /dev/nvidia-modeset; do
+        if [ -e "${dev}" ]; then
+            /usr/bin/setfacl -m "u:${TARGET_USER}:rw" "${dev}" 2>/dev/null || true
+        fi
+    done
+fi
+exit 0
