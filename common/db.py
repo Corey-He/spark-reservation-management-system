@@ -39,6 +39,9 @@ CREATE TABLE IF NOT EXISTS reservations (
     warned_5h INTEGER NOT NULL DEFAULT 0,
     warned_pre_start INTEGER NOT NULL DEFAULT 0,
     warned_pre_end INTEGER NOT NULL DEFAULT 0,
+    actual_start_ts INTEGER,
+    actual_end_ts INTEGER,
+    end_reason TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
@@ -179,6 +182,82 @@ def init_db(cfg: Dict[str, Any]) -> None:
             conn.execute(
                 "ALTER TABLE users_meta ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1"
             )
+        # Idempotent migration for actual usage columns on reservations
+        res_cols = {
+            r["name"]
+            for r in conn.execute("PRAGMA table_info(reservations)").fetchall()
+        }
+        if "actual_start_ts" not in res_cols:
+            conn.execute("ALTER TABLE reservations ADD COLUMN actual_start_ts INTEGER")
+        if "actual_end_ts" not in res_cols:
+            conn.execute("ALTER TABLE reservations ADD COLUMN actual_end_ts INTEGER")
+        if "end_reason" not in res_cols:
+            conn.execute("ALTER TABLE reservations ADD COLUMN end_reason TEXT NOT NULL DEFAULT ''")
+        # One-time idempotent backfill for pre-existing reservations missing actual bounds
+        conn.execute(
+            "UPDATE reservations SET actual_start_ts = start_ts WHERE status='active' AND actual_start_ts IS NULL"
+        )
+        conn.execute(
+            """
+            UPDATE reservations
+            SET actual_start_ts = start_ts,
+                actual_end_ts = end_ts,
+                end_reason = CASE WHEN end_reason='' THEN 'completed' ELSE end_reason END
+            WHERE status='completed' AND actual_start_ts IS NULL
+            """
+        )
+        conn.execute(
+            """
+            UPDATE reservations
+            SET actual_start_ts = start_ts,
+                actual_end_ts = MIN(end_ts, MAX(start_ts, updated_at)),
+                end_reason = CASE WHEN end_reason='' THEN 'gpu_idle_reclaim' ELSE end_reason END
+            WHERE status='cancelled_idle' AND actual_start_ts IS NULL
+            """
+        )
+        legacy_cancelled = conn.execute(
+            "SELECT id, username, start_ts, end_ts, updated_at, end_reason FROM reservations WHERE status='cancelled' AND actual_start_ts IS NULL"
+        ).fetchall()
+        for r in legacy_cancelled:
+            rid = int(r["id"])
+            res_tag = f"res#{rid}"
+            cancel_log = conn.execute(
+                """
+                SELECT actor, detail FROM audit_logs
+                WHERE action='reservation_cancel' AND target=?
+                ORDER BY id DESC LIMIT 1
+                """,
+                (res_tag,),
+            ).fetchone()
+            disabled_log = conn.execute(
+                """
+                SELECT actor, detail FROM audit_logs
+                WHERE action='cancelled_user_disabled' AND detail LIKE ?
+                ORDER BY id DESC LIMIT 1
+                """,
+                (f"%{res_tag}%",),
+            ).fetchone()
+            was_active_legacy = False
+            reason = ""
+            if disabled_log is not None:
+                was_active_legacy = True
+                reason = "user_disabled"
+            elif cancel_log is not None and "was_active=True" in str(cancel_log["detail"] or ""):
+                was_active_legacy = True
+                reason = "user_early_end" if cancel_log["actor"] == r["username"] else "admin_force_cancel"
+            if was_active_legacy:
+                act_s = int(r["start_ts"])
+                act_e = min(int(r["end_ts"]), max(act_s, int(r["updated_at"])))
+                conn.execute(
+                    """
+                    UPDATE reservations
+                    SET actual_start_ts=?,
+                        actual_end_ts=?,
+                        end_reason=CASE WHEN end_reason='' THEN ? ELSE end_reason END
+                    WHERE id=?
+                    """,
+                    (act_s, act_e, reason, rid),
+                )
         # Sync human Linux accounts into users_meta without clobbering existing roles
         existing_rows = {
             r["username"]: dict(r)
@@ -255,7 +334,15 @@ def complete_expired_active(conn: sqlite3.Connection, now: Optional[int] = None)
     ]
     for r in rows:
         conn.execute(
-            "UPDATE reservations SET status='completed', updated_at=? WHERE id=?",
+            """
+            UPDATE reservations
+            SET status='completed',
+                actual_start_ts=COALESCE(actual_start_ts, start_ts),
+                actual_end_ts=end_ts,
+                end_reason='completed',
+                updated_at=?
+            WHERE id=?
+            """,
             (ts, r["id"]),
         )
         log_audit(conn, "system", "booking_expired", r["username"], f"res#{r['id']}")
@@ -273,7 +360,7 @@ def cancel_user_reservations(
     ts = int(time.time()) if now is None else int(now)
     rows = conn.execute(
         """
-        SELECT id, status FROM reservations
+        SELECT id, status, start_ts, end_ts, actual_start_ts FROM reservations
         WHERE username=? AND status IN ('active', 'approved', 'pending_approval')
         """,
         (username,),
@@ -289,10 +376,22 @@ def cancel_user_reservations(
         else:
             if r["status"] == "active":
                 was_active = True
-            conn.execute(
-                "UPDATE reservations SET status='cancelled', updated_at=? WHERE id=?",
-                (ts, r["id"]),
-            )
+                act_s = int(r["actual_start_ts"] if r["actual_start_ts"] is not None else r["start_ts"])
+                act_e = min(int(r["end_ts"]), max(act_s, ts))
+                end_reason = "user_deleted" if actor == "system" else "user_disabled"
+                conn.execute(
+                    """
+                    UPDATE reservations
+                    SET status='cancelled', actual_start_ts=?, actual_end_ts=?, end_reason=?, updated_at=?
+                    WHERE id=?
+                    """,
+                    (act_s, act_e, end_reason, ts, r["id"]),
+                )
+            else:
+                conn.execute(
+                    "UPDATE reservations SET status='cancelled', end_reason='cancelled_before_start', updated_at=? WHERE id=?",
+                    (ts, r["id"]),
+                )
             log_audit(
                 conn,
                 actor,
@@ -301,6 +400,40 @@ def cancel_user_reservations(
                 f"owner={username} was_active={r['status'] == 'active'} reason={reason}",
             )
     return was_active
+
+
+def enrich_reservation_display_bounds(row: Dict[str, Any]) -> Dict[str, Any]:
+    """Attach display_start_ts, display_end_ts, planned_duration_sec, actual_duration_sec, and is_early_ended."""
+    out = dict(row)
+    start_ts = int(out["start_ts"])
+    end_ts = int(out["end_ts"])
+    planned_dur = max(0, end_ts - start_ts)
+    status = out.get("status") or ""
+    act_s_raw = out.get("actual_start_ts")
+    act_e_raw = out.get("actual_end_ts")
+    act_s = int(act_s_raw) if act_s_raw is not None else None
+    act_e = int(act_e_raw) if act_e_raw is not None else None
+
+    if status in ("completed", "cancelled_idle", "cancelled") and act_s is not None and act_e is not None and act_e > act_s:
+        disp_s, disp_e = act_s, act_e
+        actual_dur: Optional[int] = act_e - act_s
+        is_early_ended = act_e < (end_ts - 60)
+    elif status == "active":
+        disp_s = act_s if act_s is not None else start_ts
+        disp_e = end_ts
+        actual_dur = None
+        is_early_ended = False
+    else:
+        disp_s, disp_e = start_ts, end_ts
+        actual_dur = None
+        is_early_ended = False
+
+    out["display_start_ts"] = disp_s
+    out["display_end_ts"] = disp_e
+    out["planned_duration_sec"] = planned_dur
+    out["actual_duration_sec"] = actual_dur
+    out["is_early_ended"] = is_early_ended
+    return out
 
 
 def find_slot_conflict(

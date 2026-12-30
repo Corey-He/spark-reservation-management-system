@@ -35,6 +35,26 @@ def get_db_path() -> Path:
     return Path(os.environ.get("SPARK_BOOKING_DB", str(DB_PATH)))
 
 
+def get_metrics_db_path() -> Path:
+    override = os.environ.get("SPARK_BOOKING_METRICS_DB")
+    if override:
+        return Path(override)
+    db_override = os.environ.get("SPARK_BOOKING_DB")
+    if db_override:
+        return Path(db_override).with_name("metrics.db")
+    return DB_PATH.with_name("metrics.db")
+
+
+def get_manual_dir() -> Path:
+    override = os.environ.get("SPARK_BOOKING_MANUAL_DIR")
+    if override:
+        return Path(override)
+    db_override = os.environ.get("SPARK_BOOKING_DB")
+    if db_override:
+        return Path(db_override).parent / "manual"
+    return DB_PATH.parent / "manual"
+
+
 def get_run_dir() -> Path:
     return Path(os.environ.get("SPARK_BOOKING_RUN_DIR", str(RUN_DIR)))
 
@@ -180,10 +200,20 @@ def get_telemetry_config(cfg: Dict[str, Any]) -> Dict[str, int]:
         active_interval = 3
     active_interval = max(2, min(30, active_interval))
     try:
-        idle_interval = int(pol.get("telemetry_idle_interval_seconds", 15))
+        history_interval = int(pol.get("telemetry_history_interval_seconds", 10))
     except (TypeError, ValueError):
-        idle_interval = 15
+        history_interval = 10
+    history_interval = max(5, min(300, history_interval))
+    try:
+        idle_interval = int(pol.get("telemetry_idle_interval_seconds", 10))
+    except (TypeError, ValueError):
+        idle_interval = 10
     idle_interval = max(active_interval, min(60, idle_interval))
+    try:
+        history_retention_days = int(pol.get("telemetry_history_retention_days", 7))
+    except (TypeError, ValueError):
+        history_retention_days = 7
+    history_retention_days = max(1, min(30, history_retention_days))
     try:
         active_window = int(pol.get("telemetry_active_window_seconds", 60))
     except (TypeError, ValueError):
@@ -193,6 +223,8 @@ def get_telemetry_config(cfg: Dict[str, Any]) -> Dict[str, int]:
         "active_interval": active_interval,
         "idle_interval": idle_interval,
         "active_window": active_window,
+        "history_interval": history_interval,
+        "history_retention_days": history_retention_days,
     }
 
 

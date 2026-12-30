@@ -10,6 +10,17 @@ const state = {
   monitorTimer: null,
   lastMetrics: null,
   chartData: {},
+  historyHours: 24,
+  historyCustomRange: null,
+  historyZoomStack: [],
+  lastHistoryData: null,
+  historyChartData: {},
+  _historyInFlight: false,
+  usageDays: 7,
+  usageRecordFilter: "all",
+  lastUsageData: null,
+  _usageInFlight: false,
+  manualMeta: null,
   calendarItems: [],
   upcomingReservations: [],
   mineItems: [],
@@ -93,6 +104,9 @@ const AUDIT_ACTION_LABEL = {
   slurm_job_extended: "自动延长 Slurm 时长",
   admin_jupyter_idle_stopped: "空闲 JupyterLab 自动回收",
   unbooked_6h_evict: "未预约超时退出",
+  manual_upload: "上传使用文档",
+  manual_update: "更新使用文档",
+  manual_delete: "删除使用文档",
 };
 
 const NOTIF_RESP_LABEL = {
@@ -325,14 +339,18 @@ function toast(msg, ms = 2600) {
 
 async function api(url, opts = {}) {
   try {
+    const isFormData = typeof FormData !== "undefined" && opts.body instanceof FormData;
+    const headers = {
+      "X-Requested-With": "XMLHttpRequest",
+      ...(opts.headers || {}),
+    };
+    if (!isFormData && !Object.keys(headers).some((k) => k.toLowerCase() === "content-type")) {
+      headers["Content-Type"] = "application/json";
+    }
     const res = await fetch(url, {
       credentials: "same-origin",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Requested-With": "XMLHttpRequest",
-        ...(opts.headers || {}),
-      },
       ...opts,
+      headers,
     });
     let data = {};
     try { data = await res.json(); } catch (_) {}
@@ -444,6 +462,7 @@ function showApp() {
   $("tab-btn-admin").classList.toggle("hidden", !isAdmin);
   setDefaultBookTimes();
   refreshAll();
+  loadManualMeta();
   syncMonitorLoop();
   if (state.user && state.user.must_change_password) {
     openSelfPasswordModal("管理员设置了首次登录修改初始密码，修改后网页、SSH 与 JupyterHub 将同步生效。");
@@ -790,22 +809,66 @@ function get14DayRange() {
   };
 }
 
+const OUTCOME_LABEL = {
+  active: "进行中",
+  completed: "正常完成",
+  early_end: "提前结束",
+  force_cancel: "强制结束",
+  idle_reclaim: "空闲回收",
+  disabled_stop: "禁用终止",
+  cancelled_unused: "开始前取消",
+};
+
+function getCalBounds(it) {
+  const s = Number(it.display_start_ts ?? it.actual_start_ts ?? it.start_ts);
+  const e = Number(it.display_end_ts ?? ((it.status === "cancelled" || it.status === "cancelled_idle" || it.status === "completed") && it.actual_end_ts ? it.actual_end_ts : it.end_ts));
+  return [s, Math.max(s, e)];
+}
+
+function getResStatusLabel(it) {
+  if (!it) return "";
+  if (it.status === "cancelled") {
+    if (it.end_reason === "user_early_end") return "提前结束";
+    if (it.end_reason === "admin_force_cancel") return "强制结束";
+    if (it.end_reason === "user_disabled" || it.end_reason === "user_deleted") return "禁用终止";
+  }
+  if (it.status === "cancelled_idle" || it.end_reason === "gpu_idle_reclaim") return "空闲取消";
+  return STATUS_LABEL[it.status] || it.status;
+}
+
+function fmtAxisTick(ts, spanSec) {
+  const dt = new Date(ts * 1000);
+  const p = (n) => String(n).padStart(2, "0");
+  if (spanSec > 36 * 3600) {
+    return `${p(dt.getMonth() + 1)}/${p(dt.getDate())} ${p(dt.getHours())}:00`;
+  }
+  return `${p(dt.getHours())}:${p(dt.getMinutes())}`;
+}
+
+function fmtFullDateTimeSec(ts) {
+  const dt = new Date(ts * 1000);
+  const p = (n) => String(n).padStart(2, "0");
+  return `${dt.getFullYear()}-${p(dt.getMonth() + 1)}-${p(dt.getDate())} ${p(dt.getHours())}:${p(dt.getMinutes())}:${p(dt.getSeconds())}`;
+}
+
 function getMergedReservationsForDay(d0, d1) {
   const seen = new Set();
   const out = [];
   for (const it of [...state.upcomingReservations, ...state.calendarItems]) {
     if (!it || seen.has(it.id)) continue;
     seen.add(it.id);
-    if (it.start_ts < d1 && it.end_ts > d0) out.push(it);
+    const [bs, be] = getCalBounds(it);
+    if (bs < d1 && be > d0) out.push(it);
   }
-  out.sort((a, b) => a.start_ts - b.start_ts);
+  out.sort((a, b) => getCalBounds(a)[0] - getCalBounds(b)[0]);
   return out;
 }
 
 function buildOccBarHtml(dayItems, d0, d1) {
   const segs = dayItems.map((it) => {
-    const s = Math.max(d0, it.start_ts);
-    const e = Math.min(d1, it.end_ts);
+    const [bs, be] = getCalBounds(it);
+    const s = Math.max(d0, bs);
+    const e = Math.min(d1, be);
     const leftPct = Math.max(0, Math.min(100, ((s - d0) / 86400) * 100));
     const widthPct = Math.max(1.5, Math.min(100 - leftPct, ((e - s) / 86400) * 100));
     return `<span class="occ-seg ${esc(it.status)}" style="left:${leftPct.toFixed(2)}%;width:${widthPct.toFixed(2)}%"></span>`;
@@ -816,7 +879,10 @@ function buildOccBarHtml(dayItems, d0, d1) {
 function computeDayBookedSeconds(dayItems, d0, d1) {
   const intervals = dayItems
     .filter((it) => it.status === "active" || it.status === "approved")
-    .map((it) => [Math.max(d0, it.start_ts), Math.min(d1, it.end_ts)])
+    .map((it) => {
+      const [bs, be] = getCalBounds(it);
+      return [Math.max(d0, bs), Math.min(d1, be)];
+    })
     .filter(([s, e]) => e > s)
     .sort((a, b) => a[0] - b[0]);
   let total = 0;
@@ -1076,12 +1142,13 @@ function renderInteractiveTimeline(dateStr, dayItems) {
   }
 
   for (const it of dayItems) {
-    const s = Math.max(d0, it.start_ts);
-    const e = Math.min(d1, it.end_ts);
+    const [bs, be] = getCalBounds(it);
+    const s = Math.max(d0, bs);
+    const e = Math.min(d1, be);
     const leftPct = Math.max(0, Math.min(100, ((s - d0) / 86400) * 100));
     const widthPct = Math.max(1.2, Math.min(100 - leftPct, ((e - s) / 86400) * 100));
     const who = fmtUserDisplay(it.username, it.display_name);
-    const tip = `${STATUS_LABEL[it.status] || it.status} · ${who} ${fmtShortTime(s)}–${fmtShortTime(e)}`;
+    const tip = `${getResStatusLabel(it)} · ${who} ${fmtShortTime(s)}–${fmtShortTime(e)}`;
     const showTxt = widthPct >= 9 ? esc(who) : "";
     html += `<div class="tl-existing ${esc(it.status)}" title="${esc(tip)}" style="left:${leftPct.toFixed(2)}%;width:${widthPct.toFixed(2)}%">${showTxt}</div>`;
   }
@@ -1137,12 +1204,18 @@ function renderDayDetailModal(dateStr) {
     listEl.innerHTML = `<div class="day-detail-empty">当天暂无预约记录，可直接在下方时间条拖选预约时段。</div>`;
   } else {
     listEl.innerHTML = dayItems.map((it) => {
-      const isCross = it.start_ts < d0 || it.end_ts > d1;
+      const [bs, be] = getCalBounds(it);
+      const isCross = bs < d0 || be > d1;
       const isMine = state.user && it.username === state.user.username;
       const isAdmin = state.user && state.user.role === "admin";
-      const durH = ((it.end_ts - it.start_ts) / 3600).toFixed(1).replace(/\.0$/, "");
+      const durH = ((be - bs) / 3600).toFixed(1).replace(/\.0$/, "");
       const remTxt = it.status === "active"
         ? ` · 剩 ${fmtHumanMinutes(Math.max(0, (it.end_ts - nowSec) / 60))}`
+        : "";
+      const hasDiff = Boolean(it.is_early_ended) || (["completed", "cancelled_idle", "cancelled"].includes(it.status) && it.actual_end_ts && Math.abs(it.actual_end_ts - it.end_ts) >= 60);
+      const releasedMin = hasDiff ? Math.max(0, Math.round((it.end_ts - be) / 60)) : 0;
+      const planNote = hasDiff
+        ? `<div class="detail-res-plan-note">原预约 ${fmtDateTime(it.start_ts)} → ${fmtDateTime(it.end_ts)}${releasedMin > 0 ? `（提前释放 ${fmtHumanMinutes(releasedMin)}）` : ""}</div>`
         : "";
       const userLabel = fmtUserDisplay(it.username, it.display_name);
       const userWithAcct = fmtUserDisplayWithAccount(it.username, it.display_name);
@@ -1162,11 +1235,12 @@ function renderDayDetailModal(dateStr) {
         <div class="detail-res-card ${esc(it.status)}">
           <div class="detail-res-main">
             <div class="detail-res-top">
-              <span class="badge ${esc(it.status)}">${esc(STATUS_LABEL[it.status] || it.status)}</span>
-              <span class="detail-res-time">${fmtDateTime(it.start_ts)} → ${fmtDateTime(it.end_ts)}</span>
+              <span class="badge ${esc(it.status)}">${esc(getResStatusLabel(it))}</span>
+              <span class="detail-res-time">${fmtDateTime(bs)} → ${fmtDateTime(be)}</span>
               ${isCross ? '<span class="cross-day-pill">跨天</span>' : ""}
-              <span class="detail-res-dur">共 ${durH} 小时${remTxt}</span>
+              <span class="detail-res-dur">${hasDiff ? "实际" : "共"} ${durH} 小时${remTxt}</span>
             </div>
+            ${planNote}
             <div class="detail-res-user">
               <strong${userTitle}>${esc(userLabel)}</strong>
               ${isMine ? '<span class="self-pill">本人</span>' : ""}
@@ -1226,7 +1300,10 @@ async function loadCalendar() {
     const d0 = Math.floor(dt.getTime() / 1000);
     const d1 = Math.floor(addDays(dt, 1).getTime() / 1000);
     const isToday = isSameDay(dt, today0);
-    const dayItems = items.filter((it) => it.start_ts < d1 && it.end_ts > d0);
+    const dayItems = items.filter((it) => {
+      const [bs, be] = getCalBounds(it);
+      return bs < d1 && be > d0;
+    });
     const activeDayCount = dayItems.filter((it) => it.status === "active" || it.status === "approved").length;
     const bookedSec = computeDayBookedSeconds(dayItems, d0, d1);
     const freeH = Math.max(0, Math.round(((86400 - bookedSec) / 3600) * 10) / 10);
@@ -1236,13 +1313,15 @@ async function loadCalendar() {
     col.className = "day-col";
 
     const shown = dayItems.slice(0, 4).map((it) => {
+      const [bs, be] = getCalBounds(it);
       let timeTxt;
-      if (it.start_ts < d0 && it.end_ts > d1) timeTxt = "全天延续";
-      else if (it.start_ts < d0) timeTxt = `续→${fmtShortTime(it.end_ts)}`;
-      else if (it.end_ts > d1) timeTxt = `${fmtShortTime(it.start_ts)}→次日`;
-      else timeTxt = `${fmtShortTime(it.start_ts)}–${fmtShortTime(it.end_ts)}`;
+      if (bs < d0 && be > d1) timeTxt = "全天延续";
+      else if (bs < d0) timeTxt = `续→${fmtShortTime(be)}`;
+      else if (be > d1) timeTxt = `${fmtShortTime(bs)}→次日`;
+      else timeTxt = `${fmtShortTime(bs)}–${fmtShortTime(be)}`;
+      const earlyHint = it.is_early_ended ? ` · 实际至 ${fmtShortTime(be)}` : "";
       return `
-        <div class="day-item ${esc(it.status)}" data-action="open-day-booking" data-date="${dateAttr}" title="点击查看当日预约详情">
+        <div class="day-item ${esc(it.status)}" data-action="open-day-booking" data-date="${dateAttr}" title="点击查看当日预约详情${esc(earlyHint)}">
           <div class="di-time">${timeTxt}</div>
           <div class="di-user">${esc(fmtUserDisplay(it.username, it.display_name))}</div>
           ${it.purpose ? `<div class="di-purpose">${esc(it.purpose)}</div>` : ""}
@@ -1536,7 +1615,12 @@ function renderMine() {
   }
   tb.innerHTML = items.map((it) => {
     const hrs = ((it.end_ts - it.start_ts) / 3600).toFixed(2);
-    const remTxt = it.status === "active" ? `<div class="muted fine-print">剩 ${fmtHumanMinutes(Math.max(0, (it.end_ts - nowSec) / 60))}</div>` : "";
+    const actualSub = it.is_early_ended && it.actual_end_ts
+      ? `<div class="muted fine-print">实际 ${((it.actual_end_ts - (it.actual_start_ts ?? it.start_ts)) / 3600).toFixed(2)}h（至 ${fmtShortDateTime(it.actual_end_ts)}）</div>`
+      : "";
+    const remTxt = it.status === "active"
+      ? `<div class="muted fine-print">剩 ${fmtHumanMinutes(Math.max(0, (it.end_ts - nowSec) / 60))}</div>`
+      : actualSub;
     let noteTxt = esc(it.purpose || "-");
     if (it.status === "rejected" && it.reject_reason) {
       noteTxt = `<span style="color:#b91c1c">驳回：${esc(it.reject_reason)}</span>`;
@@ -1556,7 +1640,7 @@ function renderMine() {
         <td>${fmtDateTime(it.start_ts)}</td>
         <td>${fmtDateTime(it.end_ts)}</td>
         <td>${hrs}h${remTxt}</td>
-        <td><span class="badge ${esc(it.status)}">${esc(STATUS_LABEL[it.status] || it.status)}</span></td>
+        <td><span class="badge ${esc(it.status)}">${esc(getResStatusLabel(it))}</span></td>
         <td class="cell-purpose" title="${esc(it.status === "rejected" && it.reject_reason ? `驳回：${it.reject_reason}` : (it.purpose || ""))}">${noteTxt}</td>
         <td class="ops">${ops.length ? ops.join("") : "-"}</td>
       </tr>
@@ -1582,9 +1666,525 @@ function switchAdminSubtab(sub) {
   document.querySelectorAll(".admin-subpanel").forEach((p) => p.classList.add("hidden"));
   const target = $(`admin-sub-${sub}`);
   if (target) target.classList.remove("hidden");
+  $("chart-tooltip").classList.add("hidden");
   if (sub === "online") loadOnlineUsers();
+  if (sub === "history") {
+    requestAnimationFrame(() => {
+      if (state.lastHistoryData) renderAllHistoryCharts(state.lastHistoryData);
+      loadHistoryMetrics();
+    });
+  }
+  if (sub === "usage") loadUsageDistribution();
   if (sub === "audit") loadAuditSummary();
+  if (sub === "manual") loadManualMeta();
   syncMonitorLoop();
+}
+
+// ---------- Manual Document Download & Admin Management ----------
+
+function triggerManualDownload() {
+  const a = document.createElement("a");
+  a.href = "/api/manual/download";
+  a.rel = "noopener";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
+function renderAdminManual() {
+  const box = $("admin-manual-status");
+  const titleEl = $("admin-manual-upload-title");
+  const uploadBtn = $("btn-admin-manual-upload");
+  if (!box) return;
+  const m = state.manualMeta;
+  if (!m || !m.exists) {
+    box.innerHTML = `<div class="manual-empty-box">暂未上传使用文档；普通用户点击顶栏「文档下载」时将收到提示。</div>`;
+    if (titleEl) titleEl.textContent = "上传文档";
+    if (uploadBtn) uploadBtn.textContent = "上传文档";
+    return;
+  }
+  const uploader = fmtUserDisplayWithAccount(m.uploaded_by, m.uploaded_by_display);
+  const shaShort = m.sha256 ? String(m.sha256).slice(0, 12) : "-";
+  box.innerHTML = `
+    <div class="manual-file-name">${esc(m.filename)}</div>
+    <div class="manual-meta-row">
+      <span>大小：${esc(fmtBytesCompact(m.size_bytes))}</span>
+      <span>上传人：${esc(uploader)}</span>
+      <span>更新时间：${fmtDateTime(m.uploaded_at)}</span>
+      <span>校验：<code>${esc(shaShort)}</code></span>
+    </div>
+    <div class="manual-current-actions">
+      <button type="button" class="btn btn-pearl btn-sm" id="btn-admin-manual-dl">下载预览</button>
+      <button type="button" class="btn danger btn-sm" id="btn-admin-manual-del">删除文档</button>
+    </div>
+  `;
+  if (titleEl) titleEl.textContent = "更新（替换）当前文档";
+  if (uploadBtn) uploadBtn.textContent = "上传并替换";
+}
+
+async function loadManualMeta() {
+  const r = await api("/api/manual");
+  if (r.status === 401) return showLogin();
+  if (!r.ok) return null;
+  state.manualMeta = r.data || { exists: false };
+  const btn = $("btn-doc-download");
+  if (btn) {
+    btn.title = state.manualMeta.exists
+      ? `下载：${state.manualMeta.filename}（${fmtBytesCompact(state.manualMeta.size_bytes)}）`
+      : "暂未上传使用文档";
+  }
+  if (state.user && state.user.role === "admin") {
+    renderAdminManual();
+  }
+  return state.manualMeta;
+}
+
+// ---------- Admin 7-Day Historical Performance Curves ----------
+
+function fmtBytesCompact(bytes) {
+  const n = Number(bytes || 0);
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  if (n >= 1024) return `${(n / 1024).toFixed(0)} KB`;
+  return `${n} B`;
+}
+
+function renderHistorySvgChart(chartId, boxId, points, seriesDefs, opts = {}) {
+  const box = $(boxId);
+  if (!box) return;
+  const rect = box.getBoundingClientRect();
+  const W = Math.max(220, Math.round(rect.width || 320));
+  const H = Math.max(150, Math.round(rect.height || 180));
+  const padL = 36;
+  const padR = 10;
+  const padT = 8;
+  const padB = 20;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+
+  const validPoints = (points || []).filter((pt) => seriesDefs.some((s) => typeof pt[s.key] === "number" && Number.isFinite(pt[s.key])));
+  if (!validPoints.length) {
+    box.innerHTML = `<div class="chart-empty">所选时段暂无历史采样</div>`;
+    state.historyChartData[chartId] = null;
+    return;
+  }
+
+  const startTs = Number(opts.startTs ?? validPoints[0].ts);
+  const endTs = Number(opts.endTs ?? validPoints[validPoints.length - 1].ts);
+  const xSpan = Math.max(1, endTs - startTs);
+  const bucketSec = Number(opts.bucketSec || 10);
+  const sampleInterval = Number(opts.sampleInterval || 10);
+  const gapBreakSec = Math.max(bucketSec * 3, 90);
+  const showPeaks = bucketSec > sampleInterval;
+
+  let dataMax = 0;
+  for (const pt of validPoints) {
+    for (const s of seriesDefs) {
+      const v = pt[s.key];
+      if (typeof v === "number" && Number.isFinite(v) && v > dataMax) dataMax = v;
+      if (showPeaks && s.peakKey) {
+        const pv = pt[s.peakKey];
+        if (typeof pv === "number" && Number.isFinite(pv) && pv > dataMax) dataMax = pv;
+      }
+    }
+  }
+  const yMin = opts.yMin !== undefined ? opts.yMin : 0;
+  const yMax = opts.fixedMax !== undefined ? opts.fixedMax : niceMax(dataMax, opts.fallbackMax || 100, opts.minStep || 1);
+  const ySpan = Math.max(0.001, yMax - yMin);
+
+  const xAtTs = (ts) => padL + Math.max(0, Math.min(1, (ts - startTs) / xSpan)) * plotW;
+  const yAt = (v) => padT + plotH - ((Math.max(yMin, Math.min(yMax, v)) - yMin) / ySpan) * plotH;
+
+  let gridHtml = "";
+  for (let g = 0; g <= 3; g++) {
+    const val = yMin + (ySpan * g) / 3;
+    const y = yAt(val).toFixed(1);
+    const lbl = val >= 100 ? Math.round(val) : (Number.isInteger(val) ? val : val.toFixed(1));
+    gridHtml += `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="#e7edf3" stroke-width="1" />`;
+    gridHtml += `<text x="${padL - 5}" y="${Number(y) + 3}" text-anchor="end" fill="#64748b" font-size="9.5">${lbl}</text>`;
+  }
+
+  const tickCount = 4;
+  for (let t = 0; t <= tickCount; t++) {
+    const ts = startTs + (xSpan * t) / tickCount;
+    const x = xAtTs(ts).toFixed(1);
+    const anchor = t === 0 ? "start" : (t === tickCount ? "end" : "middle");
+    gridHtml += `<text x="${x}" y="${H - 4}" text-anchor="${anchor}" fill="#64748b" font-size="9.5">${esc(fmtAxisTick(ts, xSpan))}</text>`;
+  }
+
+  const buildSegments = (key) => {
+    const segs = [];
+    let cur = [];
+    let prevTs = null;
+    for (const pt of validPoints) {
+      const v = pt[key];
+      if (typeof v !== "number" || !Number.isFinite(v)) {
+        if (cur.length) { segs.push(cur); cur = []; }
+        prevTs = null;
+        continue;
+      }
+      if (prevTs !== null && (pt.ts - prevTs) > gapBreakSec) {
+        if (cur.length) segs.push(cur);
+        cur = [];
+      }
+      cur.push({ x: xAtTs(pt.ts), y: yAt(v), v, ts: pt.ts });
+      prevTs = pt.ts;
+    }
+    if (cur.length) segs.push(cur);
+    return segs;
+  };
+
+  let seriesHtml = "";
+  const baseY = (padT + plotH).toFixed(1);
+  for (const s of seriesDefs) {
+    if (showPeaks && s.peakKey) {
+      for (const seg of buildSegments(s.peakKey)) {
+        if (seg.length >= 2) {
+          const pPath = seg.map((c, idx) => `${idx === 0 ? "M" : "L"}${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(" ");
+          seriesHtml += `<path d="${pPath}" fill="none" stroke="${s.color}" stroke-opacity="0.45" stroke-width="1.1" stroke-dasharray="3,2.5" />`;
+        }
+      }
+    }
+    for (const seg of buildSegments(s.key)) {
+      if (seg.length >= 2) {
+        const linePath = seg.map((c, idx) => `${idx === 0 ? "M" : "L"}${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(" ");
+        if (s.area) {
+          const areaPath = `${linePath} L${seg[seg.length - 1].x.toFixed(1)},${baseY} L${seg[0].x.toFixed(1)},${baseY} Z`;
+          seriesHtml += `<path d="${areaPath}" fill="${s.color}" fill-opacity="0.11" stroke="none" />`;
+        }
+        seriesHtml += `<path d="${linePath}" fill="none" stroke="${s.color}" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" />`;
+      } else if (seg.length === 1) {
+        seriesHtml += `<circle cx="${seg[0].x.toFixed(1)}" cy="${seg[0].y.toFixed(1)}" r="2.2" fill="${s.color}" />`;
+      }
+    }
+  }
+
+  box.innerHTML = `
+    <svg class="chart-svg hist-chart-svg" viewBox="0 0 ${W} ${H}" data-hist-chart-id="${esc(chartId)}">
+      ${gridHtml}
+      ${seriesHtml}
+      <rect class="chart-brush-rect hidden" x="0" y="${padT}" width="0" height="${plotH}" fill="#4f46e5" fill-opacity="0.14" stroke="#4f46e5" stroke-width="1" />
+      <line class="hist-crosshair hidden" x1="0" y1="${padT}" x2="0" y2="${padT + plotH}" stroke="#64748b" stroke-width="1" stroke-dasharray="3,3" />
+    </svg>
+  `;
+
+  state.historyChartData[chartId] = {
+    points: validPoints,
+    seriesDefs,
+    padL,
+    padR,
+    plotW,
+    W,
+    startTs,
+    endTs,
+    xSpan,
+    bucketSec,
+    sampleInterval,
+    unit: opts.unit || "",
+  };
+}
+
+function renderAllHistoryCharts(data) {
+  if (!data) return;
+  const { points = [], summary = {}, hardware = {}, start_ts, end_ts, bucket_seconds = 10, sample_interval_seconds = 10, raw_count = 0, db_coverage = {}, retention_days = 7 } = data;
+  const isCustom = Boolean(state.historyCustomRange);
+
+  document.querySelectorAll("#history-range-bar .seg-btn").forEach((btn) => {
+    btn.classList.toggle("active", !isCustom && Number(btn.dataset.hours) === state.historyHours);
+  });
+  const resetBtn = $("btn-hist-reset-zoom");
+  if (resetBtn) resetBtn.classList.toggle("hidden", !isCustom && !state.historyZoomStack.length);
+
+  if (start_ts && end_ts) {
+    const sEl = $("hist-start");
+    const eEl = $("hist-end");
+    if (sEl && (!state.dtPicker || state.dtPicker.targetId !== "hist-start")) sEl.value = toLocalInputValue(new Date(start_ts * 1000));
+    if (eEl && (!state.dtPicker || state.dtPicker.targetId !== "hist-end")) eEl.value = toLocalInputValue(new Date(end_ts * 1000));
+    syncHistDateDisplays();
+  }
+
+  const metaEl = $("history-meta-bar");
+  if (metaEl) {
+    const covTxt = db_coverage.first_ts
+      ? `历史库已记录 ${fmtDateTime(db_coverage.first_ts)} ~ ${fmtDateTime(db_coverage.last_ts)}（共 ${db_coverage.total_samples} 点，占 ${fmtBytesCompact(db_coverage.db_size_bytes)}）`
+      : `历史库暂未累积采样（每 ${sample_interval_seconds} 秒持久化，自动保留 ${retention_days} 天）`;
+    const bucketTxt = bucket_seconds > sample_interval_seconds
+      ? `当前窗口聚合 ${bucket_seconds}s/点（虚线为桶内峰值，拖拽任意曲线可放大至 10s 原始点）`
+      : `当前窗口为 ${sample_interval_seconds}s 原始采样（${raw_count} 点）`;
+    metaEl.innerHTML = `<span>${esc(covTxt)}</span><span>${esc(bucketTxt)}</span>`;
+  }
+
+  const common = { startTs: start_ts, endTs: end_ts, bucketSec: bucket_seconds, sampleInterval: sample_interval_seconds };
+  const isAgg = bucket_seconds > sample_interval_seconds;
+
+  // 1. GPU
+  const gpuDefs = [{ key: "gpu_util", peakKey: "gpu_util_max", label: "GPU 均值", peakLabel: "峰值", color: "#059669", area: true }];
+  $("hist-val-gpu").textContent = typeof summary.gpu_util_avg === "number" ? `均值 ${summary.gpu_util_avg}%` : "--";
+  $("hist-sub-gpu").textContent = typeof summary.gpu_util_max === "number" ? `峰值 ${summary.gpu_util_max}% · ${hardware.gpu_name || "GPU"}` : "--";
+  renderHistorySvgChart("hist-gpu", "hist-box-gpu", points, gpuDefs, { ...common, fixedMax: 100, unit: "%" });
+  renderLegend("hist-leg-gpu", isAgg ? [{ label: "虚线=峰值", color: "#059669" }] : []);
+
+  // 2. CPU
+  const cpuDefs = [{ key: "cpu_pct", peakKey: "cpu_pct_max", label: "CPU 均值", peakLabel: "峰值", color: "#0284c7", area: true }];
+  $("hist-val-cpu").textContent = typeof summary.cpu_pct_avg === "number" ? `均值 ${summary.cpu_pct_avg}%` : "--";
+  $("hist-sub-cpu").textContent = typeof summary.cpu_pct_max === "number" ? `峰值 ${summary.cpu_pct_max}% · ${hardware.cpu_count || "-"} 核` : "--";
+  renderHistorySvgChart("hist-cpu", "hist-box-cpu", points, cpuDefs, { ...common, fixedMax: 100, unit: "%" });
+  renderLegend("hist-leg-cpu", isAgg ? [{ label: "虚线=峰值", color: "#0284c7" }] : []);
+
+  // 3. Temp
+  const tempDefs = [
+    { key: "cpu_temp", peakKey: "cpu_temp_max", label: "CPU", color: "#2563eb", area: false },
+    { key: "gpu_temp", peakKey: "gpu_temp_max", label: "GPU", color: "#d97706", area: false },
+  ];
+  const tParts = [];
+  if (typeof summary.cpu_temp_avg === "number") tParts.push(`CPU ${summary.cpu_temp_avg}°C`);
+  if (typeof summary.gpu_temp_avg === "number") tParts.push(`GPU ${summary.gpu_temp_avg}°C`);
+  $("hist-val-temp").textContent = tParts.length ? tParts.join(" / ") : "--";
+  const tSub = [];
+  if (typeof summary.cpu_temp_max === "number") tSub.push(`CPU 峰 ${summary.cpu_temp_max}°C`);
+  if (typeof summary.gpu_temp_max === "number") tSub.push(`GPU 峰 ${summary.gpu_temp_max}°C`);
+  $("hist-sub-temp").textContent = tSub.join(" · ") || "--";
+  renderHistorySvgChart("hist-temp", "hist-box-temp", points, tempDefs, { ...common, yMin: 20, fallbackMax: 90, minStep: 20, unit: "°C" });
+  renderLegend("hist-leg-temp", tempDefs);
+
+  // 4. Power
+  const powerDefs = [{ key: "gpu_power", peakKey: "gpu_power_max", label: "GPU", peakLabel: "峰值", color: "#7c3aed", area: true }];
+  if (hardware.cpu_power_supported) {
+    powerDefs.push({ key: "cpu_power", label: "CPU", color: "#059669", area: false });
+  }
+  $("hist-val-power").textContent = typeof summary.gpu_power_avg === "number" ? `均值 ${summary.gpu_power_avg} W` : "--";
+  $("hist-sub-power").textContent = typeof summary.gpu_power_max === "number" ? `峰值 ${summary.gpu_power_max} W` : "GPU 封装功耗";
+  renderHistorySvgChart("hist-power", "hist-box-power", points, powerDefs, { ...common, fallbackMax: 40, minStep: 10, unit: " W" });
+  renderLegend("hist-leg-power", isAgg ? [{ label: "虚线=峰值", color: "#7c3aed" }] : []);
+
+  // 5. Unified Memory
+  const memDefs = [{ key: "mem_pct", label: "统一内存", color: "#4f46e5", area: true }];
+  $("hist-val-mem").textContent = typeof summary.mem_pct_avg === "number" ? `均值 ${summary.mem_pct_avg}%` : "--";
+  $("hist-sub-mem").textContent = typeof summary.mem_used_gb_max === "number"
+    ? `峰值 ${summary.mem_used_gb_max} / ${hardware.mem_total_gb ?? 0} GB`
+    : "--";
+  renderHistorySvgChart("hist-mem", "hist-box-mem", points, memDefs, { ...common, fixedMax: 100, unit: "%" });
+  renderLegend("hist-leg-mem", []);
+
+  // 6. Fan RPM
+  const fanDefs = [{ key: "fan_rpm", peakKey: "fan_rpm_max", label: "风扇转速", peakLabel: "峰值", color: "#0d9488", area: true }];
+  $("hist-val-fan").textContent = typeof summary.fan_rpm_avg === "number" ? `均值 ${summary.fan_rpm_avg} RPM` : "--";
+  $("hist-sub-fan").textContent = typeof summary.fan_rpm_max === "number"
+    ? `范围 ${summary.fan_rpm_min ?? "-"}–${summary.fan_rpm_max} RPM`
+    : "--";
+  renderHistorySvgChart("hist-fan", "hist-box-fan", points, fanDefs, { ...common, fallbackMax: 4000, minStep: 500, unit: " RPM" });
+  renderLegend("hist-leg-fan", isAgg ? [{ label: "虚线=峰值", color: "#0d9488" }] : []);
+}
+
+async function loadHistoryMetrics() {
+  if (state._historyInFlight) return;
+  state._historyInFlight = true;
+  try {
+    let qs = "max_points=720";
+    if (state.historyCustomRange) {
+      qs += `&start_ts=${Math.floor(state.historyCustomRange.start_ts)}&end_ts=${Math.floor(state.historyCustomRange.end_ts)}`;
+    } else {
+      qs += `&hours=${state.historyHours}`;
+    }
+    const r = await api(`/api/admin/metrics/history?${qs}`);
+    if (r.status === 401) return showLogin();
+    if (!r.ok) {
+      toast(formatApiError(r.data, "读取历史监控失败"));
+      return;
+    }
+    state.lastHistoryData = r.data;
+    renderAllHistoryCharts(r.data);
+  } finally {
+    state._historyInFlight = false;
+  }
+}
+
+function exportHistoryCsv() {
+  const data = state.lastHistoryData;
+  if (!data || !(data.points || []).length) {
+    toast("当前窗口暂无可导出的数据");
+    return;
+  }
+  const cols = [
+    "ts", "time", "samples", "gpu_util", "gpu_util_max", "cpu_pct", "cpu_pct_max",
+    "gpu_temp", "cpu_temp", "nvme_temp", "gpu_power", "gpu_power_max", "cpu_power",
+    "mem_pct", "mem_used_gb", "fan_rpm", "gpu_clock_mhz", "cpu_freq_ghz", "load1",
+  ];
+  const lines = [cols.join(",")];
+  for (const pt of data.points) {
+    const row = cols.map((k) => {
+      if (k === "time") return `"${fmtFullDateTimeSec(pt.ts)}"`;
+      const v = pt[k];
+      return (v === null || v === undefined) ? "" : String(v);
+    });
+    lines.push(row.join(","));
+  }
+  const blob = new Blob(["\uFEFF" + lines.join("\n")], { type: "text/csv;charset=utf-8;" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  const stamp = new Date();
+  const p = (n) => String(n).padStart(2, "0");
+  a.href = url;
+  a.download = `spark-metrics-${stamp.getFullYear()}${p(stamp.getMonth() + 1)}${p(stamp.getDate())}-${p(stamp.getHours())}${p(stamp.getMinutes())}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+// ---------- Admin Actual Reservation Usage Distribution ----------
+
+function renderUsageDistribution() {
+  const data = state.lastUsageData;
+  if (!data) return;
+  const { summary = {}, by_user = [], daily_buckets = [], records = [] } = data;
+
+  document.querySelectorAll("#usage-range-bar .seg-btn").forEach((btn) => {
+    btn.classList.toggle("active", Number(btn.dataset.days) === state.usageDays);
+  });
+  document.querySelectorAll("#usage-record-filter .seg-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.usageFilter === state.usageRecordFilter);
+  });
+
+  $("usage-kpi-actual").textContent = `${summary.total_actual_hours ?? 0} 小时`;
+  $("usage-kpi-actual-sub").textContent = `整机实际利用率 ${summary.utilization_pct ?? 0}%`;
+
+  $("usage-kpi-fulfill").textContent = summary.fulfillment_pct !== null && summary.fulfillment_pct !== undefined
+    ? `${summary.fulfillment_pct}%`
+    : "--";
+  $("usage-kpi-fulfill-sub").textContent = `原计划 ${summary.total_planned_hours ?? 0} 小时（已开始预约）`;
+
+  $("usage-kpi-early").textContent = `${summary.early_ended_count ?? 0} / ${summary.idle_reclaim_count ?? 0} 次`;
+  $("usage-kpi-early-sub").textContent = `共提前释放 ${summary.released_early_hours ?? 0} 小时 · 开始前取消 ${summary.cancelled_unused_count ?? 0} 次`;
+
+  $("usage-kpi-users").textContent = `${summary.active_users_count ?? 0} 人`;
+  $("usage-kpi-users-sub").textContent = `累计实际占用 ${summary.occupied_count ?? 0} 段`;
+
+  // Daily 24h timeline
+  const tlEl = $("usage-daily-timeline");
+  const bucketsDesc = [...daily_buckets].reverse();
+  if (!bucketsDesc.length) {
+    tlEl.innerHTML = `<div class="muted fine-print">暂无统计数据</div>`;
+  } else {
+    tlEl.innerHTML = bucketsDesc.map((b) => {
+      const d0 = b.day_start_ts;
+      const dSpan = Math.max(1, b.day_end_ts - d0);
+      const actSegs = (b.segments || []).map((seg) => {
+        const l = Math.max(0, Math.min(100, ((seg.start_ts - d0) / dSpan) * 100));
+        const w = Math.max(0.8, Math.min(100 - l, ((seg.end_ts - seg.start_ts) / dSpan) * 100));
+        const who = fmtUserDisplay(seg.username, seg.display_name);
+        const cls = seg.outcome === "active"
+          ? "is-active"
+          : (seg.outcome === "idle_reclaim" ? "is-idle" : (["early_end", "force_cancel", "disabled_stop"].includes(seg.outcome) ? "is-early" : ""));
+        const tip = `实际占用 · #${seg.id} ${who} · ${fmtShortTime(seg.start_ts)}–${fmtShortTime(seg.end_ts)}（${OUTCOME_LABEL[seg.outcome] || seg.outcome}）`;
+        return `<span class="usage-seg-actual ${cls}" data-tip="${esc(tip)}" style="left:${l.toFixed(2)}%;width:${w.toFixed(2)}%"></span>`;
+      }).join("");
+      const relSegs = (b.released_segments || []).map((seg) => {
+        const l = Math.max(0, Math.min(100, ((seg.start_ts - d0) / dSpan) * 100));
+        const w = Math.max(0.8, Math.min(100 - l, ((seg.end_ts - seg.start_ts) / dSpan) * 100));
+        const who = fmtUserDisplay(seg.username, seg.display_name);
+        const tip = `提前释放 · #${seg.id} ${who} · 原计划 ${fmtShortTime(seg.start_ts)}–${fmtShortTime(seg.end_ts)}（${OUTCOME_LABEL[seg.outcome] || seg.outcome}）`;
+        return `<span class="usage-seg-released" data-tip="${esc(tip)}" style="left:${l.toFixed(2)}%;width:${w.toFixed(2)}%"></span>`;
+      }).join("");
+      return `
+        <div class="usage-day-row">
+          <span class="usage-day-label">${esc(b.label)}</span>
+          <div class="usage-day-track">${relSegs}${actSegs}</div>
+          <span class="usage-day-hours">${esc(b.actual_hours)}h</span>
+        </div>
+      `;
+    }).join("");
+  }
+
+  // Per-user breakdown
+  const userEl = $("usage-user-list");
+  if (!by_user.length) {
+    userEl.innerHTML = `<div class="muted fine-print">该时间范围内暂无预约使用记录</div>`;
+  } else {
+    const maxActual = Math.max(0.1, ...by_user.map((u) => Number(u.actual_hours || 0)));
+    userEl.innerHTML = by_user.map((u) => {
+      const pct = Math.max(0, Math.min(100, (Number(u.actual_hours || 0) / maxActual) * 100));
+      const label = fmtUserDisplayWithAccount(u.username, u.display_name);
+      const flags = [];
+      if (u.early_ended_count > 0) flags.push(`提前结束 ${u.early_ended_count}`);
+      if (u.idle_reclaim_count > 0) flags.push(`闲置回收 ${u.idle_reclaim_count}`);
+      if (u.cancelled_unused_count > 0) flags.push(`未开始取消 ${u.cancelled_unused_count}`);
+      return `
+        <div class="usage-user-row">
+          <div class="usage-user-top">
+            <strong>${esc(label)}</strong>
+            <span><strong>${esc(u.actual_hours)}h</strong> <span class="muted">/ 计划 ${esc(u.planned_hours)}h（${esc(u.share_pct)}%）</span></span>
+          </div>
+          <div class="progress-track"><div class="progress-fill" style="width:${pct.toFixed(1)}%"></div></div>
+          <div class="usage-user-meta">
+            <span>实际占用 ${esc(u.booking_count)} 段${u.released_early_hours > 0 ? ` · 释放 ${esc(u.released_early_hours)}h` : ""}</span>
+            <span>${esc(flags.join(" · ") || "全部按计划完成")}</span>
+          </div>
+        </div>
+      `;
+    }).join("");
+  }
+
+  // Records table
+  const tb = $("usage-records-tbody");
+  const filtered = records.filter((r) => {
+    if (state.usageRecordFilter === "early") {
+      return ["early_end", "force_cancel", "idle_reclaim", "disabled_stop"].includes(r.outcome);
+    }
+    if (state.usageRecordFilter === "occupied") {
+      return r.outcome !== "cancelled_unused";
+    }
+    return true;
+  });
+  if (!filtered.length) {
+    tb.innerHTML = `<tr><td colspan="8" class="muted">暂无匹配明细</td></tr>`;
+    return;
+  }
+  tb.innerHTML = filtered.map((r) => {
+    const label = fmtUserDisplayWithAccount(r.username, r.display_name);
+    const actualSpanTxt = r.outcome === "cancelled_unused"
+      ? `<span class="muted">未开始</span>`
+      : (r.outcome === "active"
+        ? `${fmtShortDateTime(r.actual_start_ts ?? r.start_ts)} → 进行中`
+        : `${fmtShortDateTime(r.actual_start_ts ?? r.start_ts)} → ${fmtShortDateTime(r.actual_end_ts ?? r.end_ts)}`);
+    const hrsTxt = r.actual_hours === null || r.actual_hours === undefined
+      ? `${r.planned_hours}h / -`
+      : `${r.planned_hours}h / <strong>${r.actual_hours}h</strong>`;
+    const diffTxt = r.released_early_hours > 0
+      ? `<span style="color:#b45309">-${r.released_early_hours}h</span>`
+      : "-";
+    const curveBtn = r.can_view_metrics
+      ? `<button type="button" class="link-btn" data-action="view-res-curve" data-start="${esc(r.actual_start_ts ?? r.start_ts)}" data-end="${esc(r.actual_end_ts ?? r.display_end_ts)}">查看曲线 ›</button>`
+      : `<span class="muted fine-print">-</span>`;
+    return `
+      <tr>
+        <td>#${esc(r.id)}</td>
+        <td>${esc(label)}</td>
+        <td>${fmtShortDateTime(r.start_ts)} → ${fmtShortDateTime(r.end_ts)}</td>
+        <td>${actualSpanTxt}</td>
+        <td>${hrsTxt}</td>
+        <td>${diffTxt}</td>
+        <td><span class="badge outcome-${esc(r.outcome)} ${esc(r.status)}">${esc(OUTCOME_LABEL[r.outcome] || r.outcome)}</span></td>
+        <td>${curveBtn}</td>
+      </tr>
+    `;
+  }).join("");
+}
+
+async function loadUsageDistribution() {
+  if (state._usageInFlight) return;
+  state._usageInFlight = true;
+  try {
+    const r = await api(`/api/admin/usage-distribution?days=${state.usageDays}`);
+    if (r.status === 401) return showLogin();
+    if (!r.ok) {
+      toast(formatApiError(r.data, "读取使用分布失败"));
+      return;
+    }
+    state.lastUsageData = r.data;
+    renderUsageDistribution();
+  } finally {
+    state._usageInFlight = false;
+  }
 }
 
 async function loadOnlineUsers() {
@@ -2006,12 +2606,37 @@ function getDtPickerSelectedDate() {
   return parseLocalInputValue($(state.dtPicker.targetId)?.value) || new Date(getDefaultBookStartSec() * 1000);
 }
 
+function syncHistDateDisplays() {
+  for (const [inputId, dispId] of [["hist-start", "hist-start-display"], ["hist-end", "hist-end-display"]]) {
+    const val = $(inputId)?.value || "";
+    const out = $(dispId);
+    if (!out) continue;
+    const m = val.match(/^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})/);
+    out.textContent = m ? `${m[1]} ${m[2]}` : "--";
+  }
+}
+
+function getDtPickerBounds(dp) {
+  const today0 = localMidnight(new Date(getServerNowSec() * 1000));
+  if (dp && dp.mode === "history") {
+    const retDays = Math.max(1, Number(state.lastHistoryData?.retention_days || 7));
+    return {
+      minDate0: addDays(today0, -(retDays + 1)),
+      maxDate0: today0,
+    };
+  }
+  return {
+    minDate0: today0,
+    maxDate0: localMidnight(new Date(getMaxAllowedTs() * 1000)),
+  };
+}
+
 function renderDateTimePickerCalendar() {
   const dp = state.dtPicker;
   if (!dp) return;
   const sel = getDtPickerSelectedDate();
   const today0 = localMidnight(new Date(getServerNowSec() * 1000));
-  const maxDate0 = localMidnight(new Date(getMaxAllowedTs() * 1000));
+  const { minDate0, maxDate0 } = getDtPickerBounds(dp);
   const p = (n) => String(n).padStart(2, "0");
 
   $("dtp-month-label").textContent = `${dp.viewYear} 年 ${dp.viewMonth + 1} 月`;
@@ -2026,7 +2651,7 @@ function renderDateTimePickerCalendar() {
     const outMonth = dt.getMonth() !== dp.viewMonth;
     const isToday = isSameDay(d0, today0);
     const isSel = isSameDay(d0, sel);
-    const disabled = d0 < today0 || d0 > maxDate0;
+    const disabled = d0 < minDate0 || d0 > maxDate0;
     const cls = [
       "dtp-day",
       outMonth ? "is-out-month" : "",
@@ -2039,7 +2664,7 @@ function renderDateTimePickerCalendar() {
   $("dtp-days").innerHTML = cells.join("");
 
   // Disable month navigation outside allowed year-month span
-  const minYm = today0.getFullYear() * 12 + today0.getMonth();
+  const minYm = minDate0.getFullYear() * 12 + minDate0.getMonth();
   const maxYm = maxDate0.getFullYear() * 12 + maxDate0.getMonth();
   const curYm = dp.viewYear * 12 + dp.viewMonth;
   $("dtp-prev-month").disabled = curYm <= minYm;
@@ -2120,11 +2745,14 @@ function openDateTimePicker(targetId, triggerEl) {
     return;
   }
   closeDateTimePicker({ confirm: true });
-  const cur = parseLocalInputValue($(targetId)?.value) || new Date(getDefaultBookStartSec() * 1000);
+  const mode = triggerEl?.dataset?.dtMode || "booking";
+  const cur = parseLocalInputValue($(targetId)?.value) || new Date((mode === "history" ? getServerMinuteFloorSec() : getDefaultBookStartSec()) * 1000);
   state.dtPicker = {
     targetId,
+    mode,
     viewYear: cur.getFullYear(),
     viewMonth: cur.getMonth(),
+    prevVal: $(targetId)?.value || "",
     prevStart: $("book-start").value,
     prevEnd: $("book-end").value,
   };
@@ -2133,8 +2761,14 @@ function openDateTimePicker(targetId, triggerEl) {
     b.classList.toggle("is-open", active);
     b.setAttribute("aria-expanded", active ? "true" : "false");
   });
-  $("dtp-title").textContent = targetId === "book-start" ? "选择开始时间" : "选择结束时间";
-  $("dtp-now-btn").classList.toggle("hidden", targetId !== "book-start");
+  const titleMap = {
+    "book-start": "选择开始时间",
+    "book-end": "选择结束时间",
+    "hist-start": "选择历史开始时间",
+    "hist-end": "选择历史结束时间",
+  };
+  $("dtp-title").textContent = titleMap[targetId] || "选择时间";
+  $("dtp-now-btn").classList.toggle("hidden", targetId !== "book-start" && targetId !== "hist-end");
   $("dt-picker-popover").classList.remove("hidden");
   renderDateTimePickerCalendar();
   renderDateTimePickerTimeCols(true);
@@ -2144,6 +2778,15 @@ function openDateTimePicker(targetId, triggerEl) {
 function applyDateTimePickerValue(dateObj) {
   const dp = state.dtPicker;
   if (!dp) return;
+  if (dp.mode === "history") {
+    $(dp.targetId).value = toLocalInputValue(dateObj);
+    dp.viewYear = dateObj.getFullYear();
+    dp.viewMonth = dateObj.getMonth();
+    syncHistDateDisplays();
+    renderDateTimePickerCalendar();
+    renderDateTimePickerTimeCols(false);
+    return;
+  }
   const maxTs = getMaxAllowedTs();
   const minBookSec = Math.max(15, Number(state.overview?.policy?.min_booking_minutes) || 15) * 60;
   const prevS = parseLocalInputValue($("book-start").value);
@@ -2174,6 +2817,19 @@ function applyDateTimePickerValue(dateObj) {
 function closeDateTimePicker({ revert = false, confirm = false } = {}) {
   const dp = state.dtPicker;
   if (!dp) return;
+  if (dp.mode === "history") {
+    if (revert && $(dp.targetId)) {
+      $(dp.targetId).value = dp.prevVal || "";
+      syncHistDateDisplays();
+    }
+    $("dt-picker-popover").classList.add("hidden");
+    document.querySelectorAll(".dt-trigger-btn").forEach((b) => {
+      b.classList.remove("is-open");
+      b.setAttribute("aria-expanded", "false");
+    });
+    state.dtPicker = null;
+    return;
+  }
   if (revert) {
     $("book-start").value = dp.prevStart;
     $("book-end").value = dp.prevEnd;
@@ -2274,6 +2930,213 @@ $("admin-subtab-bar").addEventListener("click", (e) => {
   const btn = e.target.closest("button[data-subtab]");
   if (!btn) return;
   switchAdminSubtab(btn.dataset.subtab);
+});
+
+// History telemetry toolbar & synchronized crosshair + drag zoom
+$("history-range-bar").addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-hours]");
+  if (!btn) return;
+  state.historyHours = Number(btn.dataset.hours) || 24;
+  state.historyCustomRange = null;
+  state.historyZoomStack = [];
+  loadHistoryMetrics();
+});
+$("btn-hist-apply").addEventListener("click", () => {
+  const sd = parseLocalInputValue($("hist-start").value);
+  const ed = parseLocalInputValue($("hist-end").value);
+  if (!sd || !ed || ed <= sd) {
+    toast("请选择有效的开始与结束时间");
+    return;
+  }
+  state.historyZoomStack = [];
+  state.historyCustomRange = {
+    start_ts: Math.floor(sd.getTime() / 1000),
+    end_ts: Math.floor(ed.getTime() / 1000),
+  };
+  loadHistoryMetrics();
+});
+$("btn-hist-reset-zoom").addEventListener("click", () => {
+  if (state.historyZoomStack.length) {
+    state.historyCustomRange = state.historyZoomStack.pop();
+  } else {
+    state.historyCustomRange = null;
+  }
+  loadHistoryMetrics();
+});
+$("btn-hist-export").addEventListener("click", exportHistoryCsv);
+
+(function setupHistoryChartInteractions() {
+  const grid = $("history-charts-grid");
+  if (!grid) return;
+  let brush = null;
+
+  const findNearestPoint = (cd, targetTs) => {
+    const pts = cd.points || [];
+    if (!pts.length) return null;
+    let lo = 0;
+    let hi = pts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (pts[mid].ts < targetTs) lo = mid + 1;
+      else hi = mid;
+    }
+    if (lo > 0 && Math.abs(pts[lo - 1].ts - targetTs) <= Math.abs(pts[lo].ts - targetTs)) {
+      return pts[lo - 1];
+    }
+    return pts[lo];
+  };
+
+  grid.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 && e.pointerType === "mouse") return;
+    const svg = e.target.closest("svg.hist-chart-svg");
+    if (!svg) return;
+    const cd = state.historyChartData[svg.dataset.histChartId];
+    if (!cd || !cd.points.length) return;
+    const rect = svg.getBoundingClientRect();
+    const relX = ((e.clientX - rect.left) / Math.max(1, rect.width)) * cd.W;
+    const clampedX = Math.max(cd.padL, Math.min(cd.padL + cd.plotW, relX));
+    brush = { svg, cd, startX: clampedX, curX: clampedX, pointerId: e.pointerId };
+    try { svg.setPointerCapture(e.pointerId); } catch (_) {}
+  });
+
+  grid.addEventListener("pointermove", (e) => {
+    const svg = e.target.closest("svg.hist-chart-svg") || (brush ? brush.svg : null);
+    const tip = $("chart-tooltip");
+    if (!svg) { tip.classList.add("hidden"); return; }
+    const cd = state.historyChartData[svg.dataset.histChartId];
+    if (!cd || !cd.points.length) { tip.classList.add("hidden"); return; }
+    const rect = svg.getBoundingClientRect();
+    const relX = ((e.clientX - rect.left) / Math.max(1, rect.width)) * cd.W;
+    const clampedX = Math.max(cd.padL, Math.min(cd.padL + cd.plotW, relX));
+
+    if (brush && brush.pointerId === e.pointerId) {
+      brush.curX = clampedX;
+      const bRect = brush.svg.querySelector(".chart-brush-rect");
+      if (bRect) {
+        const bx = Math.min(brush.startX, brush.curX);
+        const bw = Math.abs(brush.curX - brush.startX);
+        bRect.setAttribute("x", bx.toFixed(1));
+        bRect.setAttribute("width", bw.toFixed(1));
+        bRect.classList.toggle("hidden", bw < 3);
+      }
+      tip.classList.add("hidden");
+      return;
+    }
+
+    const frac = Math.max(0, Math.min(1, (clampedX - cd.padL) / Math.max(1, cd.plotW)));
+    const hoverTs = cd.startTs + frac * cd.xSpan;
+    const pt = findNearestPoint(cd, hoverTs);
+    if (!pt) { tip.classList.add("hidden"); return; }
+
+    // Sync crosshair across all 6 history charts
+    grid.querySelectorAll("svg.hist-chart-svg").forEach((otherSvg) => {
+      const oCd = state.historyChartData[otherSvg.dataset.histChartId];
+      const ch = otherSvg.querySelector(".hist-crosshair");
+      if (!oCd || !ch) return;
+      const ox = oCd.padL + Math.max(0, Math.min(1, (pt.ts - oCd.startTs) / oCd.xSpan)) * oCd.plotW;
+      ch.setAttribute("x1", ox.toFixed(1));
+      ch.setAttribute("x2", ox.toFixed(1));
+      ch.classList.remove("hidden");
+    });
+
+    const header = pt.samples > 1 && pt.ts_end > pt.ts_start
+      ? `<strong>${fmtShortDateTime(pt.ts_start)} – ${fmtShortTime(pt.ts_end)}</strong> <span style="opacity:.75">(${pt.samples}点)</span>`
+      : `<strong>${fmtFullDateTimeSec(pt.ts)}</strong>`;
+    const lines = [header];
+    for (const s of cd.seriesDefs) {
+      const v = pt[s.key];
+      if (typeof v === "number" && Number.isFinite(v)) {
+        let extra = "";
+        if (cd.bucketSec > cd.sampleInterval && s.peakKey && typeof pt[s.peakKey] === "number") {
+          extra = `（峰 ${pt[s.peakKey]}${cd.unit}）`;
+        } else if (s.key === "mem_pct" && typeof pt.mem_used_gb === "number") {
+          extra = `（${pt.mem_used_gb} GB）`;
+        }
+        lines.push(`${esc(s.label)}：${esc(v)}${esc(cd.unit)}${esc(extra)}`);
+      }
+    }
+    tip.innerHTML = lines.join("<br/>");
+    tip.classList.remove("hidden");
+    const tipX = Math.min(window.innerWidth - 220, e.clientX + 14);
+    const tipY = Math.max(12, e.clientY - 12);
+    tip.style.left = `${tipX}px`;
+    tip.style.top = `${tipY}px`;
+  });
+
+  const finishBrush = (e) => {
+    if (!brush) return;
+    const { svg, cd, startX, curX, pointerId } = brush;
+    brush = null;
+    try { svg.releasePointerCapture(pointerId); } catch (_) {}
+    const bRect = svg.querySelector(".chart-brush-rect");
+    if (bRect) bRect.classList.add("hidden");
+    const dx = Math.abs(curX - startX);
+    if (dx < 10) return;
+    const f0 = Math.max(0, Math.min(1, (Math.min(startX, curX) - cd.padL) / Math.max(1, cd.plotW)));
+    const f1 = Math.max(0, Math.min(1, (Math.max(startX, curX) - cd.padL) / Math.max(1, cd.plotW)));
+    let ns = Math.floor(cd.startTs + f0 * cd.xSpan);
+    let ne = Math.ceil(cd.startTs + f1 * cd.xSpan);
+    if (ne - ns < 300) {
+      const mid = Math.floor((ns + ne) / 2);
+      ns = mid - 150;
+      ne = mid + 150;
+    }
+    state.historyZoomStack.push(state.historyCustomRange ? { ...state.historyCustomRange } : null);
+    state.historyCustomRange = { start_ts: ns, end_ts: ne };
+    loadHistoryMetrics();
+  };
+  grid.addEventListener("pointerup", finishBrush);
+  grid.addEventListener("pointercancel", finishBrush);
+  grid.addEventListener("mouseleave", () => {
+    if (brush) return;
+    $("chart-tooltip").classList.add("hidden");
+    grid.querySelectorAll(".hist-crosshair").forEach((el) => el.classList.add("hidden"));
+  });
+})();
+
+// Usage distribution listeners
+$("usage-range-bar").addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-days]");
+  if (!btn) return;
+  state.usageDays = Number(btn.dataset.days) || 7;
+  loadUsageDistribution();
+});
+$("usage-record-filter").addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-usage-filter]");
+  if (!btn) return;
+  state.usageRecordFilter = btn.dataset.usageFilter || "all";
+  renderUsageDistribution();
+});
+$("usage-daily-timeline").addEventListener("mousemove", (e) => {
+  const seg = e.target.closest("[data-tip]");
+  const tip = $("chart-tooltip");
+  if (!seg) { tip.classList.add("hidden"); return; }
+  tip.textContent = seg.dataset.tip || "";
+  tip.classList.remove("hidden");
+  tip.style.left = `${Math.min(window.innerWidth - 260, e.clientX + 12)}px`;
+  tip.style.top = `${Math.max(12, e.clientY - 28)}px`;
+});
+$("usage-daily-timeline").addEventListener("mouseleave", () => {
+  $("chart-tooltip").classList.add("hidden");
+});
+$("usage-records-tbody").addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-action='view-res-curve']");
+  if (!btn) return;
+  const s = Number(btn.dataset.start);
+  const en = Number(btn.dataset.end);
+  if (!Number.isFinite(s) || !Number.isFinite(en)) return;
+  const nowSec = getServerNowSec();
+  const retDays = Number(state.lastUsageData?.retention_days || 7);
+  const earliest = nowSec - retDays * 86400;
+  const qStart = Math.max(earliest, s - 300);
+  const qEnd = Math.min(nowSec, en + 300);
+  if (qEnd <= qStart) {
+    toast("该时段已超出历史曲线保留范围");
+    return;
+  }
+  state.historyZoomStack = [];
+  state.historyCustomRange = { start_ts: qStart, end_ts: qEnd };
+  switchAdminSubtab("history");
 });
 $("online-filter-bar").addEventListener("click", (e) => {
   const btn = e.target.closest("button[data-online-filter]");
@@ -2553,6 +3416,117 @@ $("login-form").addEventListener("submit", async (e) => {
 });
 
 $("btn-logout").addEventListener("click", async () => { await api("/api/logout", { method: "POST" }); showLogin(); });
+$("btn-doc-download").addEventListener("click", async () => {
+  const meta = await loadManualMeta();
+  if (!meta) {
+    toast("暂时无法获取文档信息，请稍后再试");
+    return;
+  }
+  if (!meta.exists) {
+    toast("管理员暂未上传使用文档");
+    return;
+  }
+  triggerManualDownload();
+});
+
+// Admin manual upload / update / delete
+(function setupAdminManualUI() {
+  const dropzone = $("admin-manual-dropzone");
+  const fileInput = $("admin-manual-file");
+  const selectedEl = $("admin-manual-selected");
+  const errEl = $("admin-manual-error");
+  const uploadBtn = $("btn-admin-manual-upload");
+  const clearBtn = $("btn-admin-manual-clear");
+  const statusBox = $("admin-manual-status");
+  if (!dropzone || !fileInput || !uploadBtn) return;
+
+  let chosenFile = null;
+  const setChosenFile = (f) => {
+    chosenFile = f || null;
+    if (errEl) errEl.classList.add("hidden");
+    if (chosenFile) {
+      selectedEl.textContent = `已选择：${chosenFile.name}（${fmtBytesCompact(chosenFile.size)}）`;
+      selectedEl.classList.remove("hidden");
+      clearBtn.classList.remove("hidden");
+      uploadBtn.disabled = false;
+    } else {
+      fileInput.value = "";
+      selectedEl.textContent = "";
+      selectedEl.classList.add("hidden");
+      clearBtn.classList.add("hidden");
+      uploadBtn.disabled = true;
+    }
+  };
+
+  dropzone.addEventListener("click", () => fileInput.click());
+  dropzone.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      fileInput.click();
+    }
+  });
+  fileInput.addEventListener("change", () => setChosenFile(fileInput.files?.[0] || null));
+  dropzone.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    dropzone.classList.add("is-dragover");
+  });
+  dropzone.addEventListener("dragleave", () => dropzone.classList.remove("is-dragover"));
+  dropzone.addEventListener("drop", (e) => {
+    e.preventDefault();
+    dropzone.classList.remove("is-dragover");
+    const f = e.dataTransfer?.files?.[0];
+    if (f) setChosenFile(f);
+  });
+  clearBtn.addEventListener("click", () => setChosenFile(null));
+
+  uploadBtn.addEventListener("click", async () => {
+    if (!chosenFile) return;
+    if (errEl) errEl.classList.add("hidden");
+    const origText = uploadBtn.textContent;
+    uploadBtn.disabled = true;
+    uploadBtn.textContent = "上传中…";
+    try {
+      const fd = new FormData();
+      fd.append("file", chosenFile);
+      const r = await api("/api/admin/manual", { method: "POST", body: fd });
+      if (r.status === 401) return showLogin();
+      if (r.ok) {
+        setChosenFile(null);
+        await loadManualMeta();
+        toast(r.data.replaced ? "文档已更新" : "文档已上传");
+      } else {
+        if (errEl) {
+          errEl.textContent = formatApiError(r.data, "上传失败");
+          errEl.classList.remove("hidden");
+        }
+        uploadBtn.disabled = false;
+      }
+    } finally {
+      if (chosenFile) uploadBtn.textContent = origText;
+    }
+  });
+
+  if (statusBox) {
+    statusBox.addEventListener("click", async (e) => {
+      if (e.target.closest("#btn-admin-manual-dl")) {
+        triggerManualDownload();
+        return;
+      }
+      if (e.target.closest("#btn-admin-manual-del")) {
+        const name = state.manualMeta?.filename || "当前文档";
+        if (!confirm(`确认删除使用文档「${name}」？删除后用户将无法下载。`)) return;
+        const r = await api("/api/admin/manual", { method: "DELETE" });
+        if (r.status === 401) return showLogin();
+        if (r.ok) {
+          await loadManualMeta();
+          toast("已删除使用文档");
+        } else {
+          toast(formatApiError(r.data, "删除失败"));
+        }
+      }
+    });
+  }
+})();
 $("btn-self-password").addEventListener("click", () => openSelfPasswordModal());
 $("spw-cancel").addEventListener("click", () => $("modal-self-password").classList.add("hidden"));
 $("self-password-form").addEventListener("submit", async (e) => {
@@ -2612,7 +3586,13 @@ if (mineNewBtn) {
     }
   });
 }
-$("admin-refresh").addEventListener("click", () => { loadUpcomingForChecks(); loadAdmin(); });
+$("admin-refresh").addEventListener("click", () => {
+  loadUpcomingForChecks();
+  loadAdmin();
+  if (state.adminSubtab === "history") loadHistoryMetrics();
+  if (state.adminSubtab === "usage") loadUsageDistribution();
+  if (state.adminSubtab === "manual") loadManualMeta();
+});
 $("user-search").addEventListener("input", renderAdminUsers);
 $("user-role-filter").addEventListener("change", renderAdminUsers);
 
@@ -2648,8 +3628,10 @@ $("dur-quick-btns").addEventListener("click", (e) => {
   if (rawEndMs > maxMs) toast(`已自动截断至 ${state.maxAdvanceDays} 天预约上限`);
 });
 // Custom 24-hour Date-Time Picker Popover Events
-["book-start-trigger", "book-end-trigger"].forEach((id) => {
-  $(id).addEventListener("click", (e) => {
+["book-start-trigger", "book-end-trigger", "hist-start-trigger", "hist-end-trigger"].forEach((id) => {
+  const el = $(id);
+  if (!el) return;
+  el.addEventListener("click", (e) => {
     const btn = e.currentTarget;
     openDateTimePicker(btn.dataset.dtTarget, btn);
   });
@@ -2811,10 +3793,10 @@ document.addEventListener("keydown", (e) => {
 document.addEventListener("visibilitychange", syncMonitorLoop);
 let _resizeTimer = null;
 window.addEventListener("resize", () => {
-  if (state.activeTab !== "calendar" || !state.lastMetrics) return;
   clearTimeout(_resizeTimer);
   _resizeTimer = setTimeout(() => {
     if (state.activeTab === "calendar" && state.lastMetrics) renderAllCharts(state.lastMetrics);
+    if (state.activeTab === "admin" && state.adminSubtab === "history" && state.lastHistoryData) renderAllHistoryCharts(state.lastHistoryData);
   }, 150);
 });
 
@@ -2909,6 +3891,8 @@ $("btn-test-dingtalk").addEventListener("click", async () => {
       if (state.activeTab === "calendar") {
         loadCalendar();
         loadUpcomingForChecks();
+      } else if (state.activeTab === "admin" && state.adminSubtab === "history" && !state.historyCustomRange) {
+        loadHistoryMetrics();
       }
     }
   }, 30000);

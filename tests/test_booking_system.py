@@ -17,6 +17,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 from common import config as cfg_mod
 from common import db as db_mod
+from common import metrics_store as ms_mod
 from common import sysops as sysops_mod
 from enforcer.daemon import EnforcerDaemon
 from notify.dingtalk import NotificationService
@@ -1571,7 +1572,7 @@ class TestEnforcerDaemon(IsolatedEnvMixin, unittest.TestCase):
         self.assertEqual(mock_lc.call_count, 1)
         self.assertEqual(mock_acl.call_args.kwargs["gui_users"], {"admin1"})
         self.assertEqual(mock_usage.call_args.kwargs["sessions_by_user"], sessions)
-        self.assertEqual(idle_payload["interval_seconds"], 15)
+        self.assertEqual(idle_payload["interval_seconds"], 10)
 
         touch_path.write_text("", encoding="utf-8")
         os.utime(touch_path, (base, base))
@@ -1585,6 +1586,144 @@ class TestEnforcerDaemon(IsolatedEnvMixin, unittest.TestCase):
              mock.patch("enforcer.daemon.get_all_user_slice_usage", return_value={}):
             active_payload = self.daemon.collect_metrics_sample(now=base + 5)
         self.assertEqual(active_payload["interval_seconds"], 3)
+
+
+    def test_metrics_store_10s_persistence_downsampling_and_retention(self):
+        ms_mod.init_metrics_db()
+        base = int(time.time())
+        base = (base // 10) * 10
+
+        # Insert 1500 simulated 10s samples (~4.16h) plus 2 expired samples older than 7 days
+        ms_mod.record_metrics_sample({"ts": base - 8 * 86400, "cpu_pct": 1.0, "gpu_util": 1})
+        ms_mod.record_metrics_sample({"ts": base - 7 * 86400 - 10, "cpu_pct": 2.0, "gpu_util": 2})
+
+        start = base - 1500 * 10
+        conn = ms_mod.get_metrics_conn()
+        try:
+            rows = []
+            for i in range(1500):
+                ts = start + i * 10
+                gpu = 95 if i == 500 else (i % 50)
+                cpu = round(10.0 + (i % 20), 1)
+                rows.append((ts, cpu, 2.5, 0.5, 30.0, 36.0, 42.0, 35.0, None, 2100 + (i % 400), gpu, 10, 40.0 + (i % 15), 12.5 + (i % 20), 1200))
+            conn.executemany(
+                """
+                INSERT OR REPLACE INTO metrics_samples (
+                    ts, cpu_pct, cpu_freq_ghz, load1, mem_pct, mem_used_gb,
+                    cpu_temp, nvme_temp, cpu_power, fan_rpm,
+                    gpu_util, gpu_mem_util, gpu_temp, gpu_power, gpu_clock_mhz
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows,
+            )
+        finally:
+            conn.close()
+
+        # Warm loader returns newest rows in ascending ts order
+        recent = ms_mod.load_recent_metrics_samples(since_ts=base - 600, limit=15)
+        self.assertEqual(len(recent), 15)
+        self.assertLess(recent[0]["ts"], recent[-1]["ts"])
+
+        # Raw query when raw_count <= max_points
+        raw_res = ms_mod.query_metrics_history(base - 300, base, max_points=100, sample_interval_sec=10)
+        self.assertEqual(raw_res["bucket_seconds"], 10)
+        self.assertEqual(raw_res["raw_count"], raw_res["points_count"])
+        self.assertEqual(raw_res["points"][0]["samples"], 1)
+
+        # Downsampled query when raw_count > max_points preserves AVG and MAX peaks
+        agg_res = ms_mod.query_metrics_history(start, base, max_points=120, sample_interval_sec=10)
+        self.assertGreater(agg_res["bucket_seconds"], 10)
+        self.assertLessEqual(agg_res["points_count"], 125)
+        self.assertEqual(agg_res["raw_count"], 1500)
+        self.assertEqual(agg_res["summary"]["gpu_util_max"], 95)
+        self.assertEqual(max(p["gpu_util_max"] for p in agg_res["points"]), 95)
+        self.assertGreater(agg_res["db_coverage"]["db_size_bytes"], 0)
+
+        # Retention pruning deletes expired >7d rows only
+        deleted = ms_mod.prune_metrics_history(now=base, retention_days=7)
+        self.assertEqual(deleted, 2)
+        post = ms_mod.query_metrics_history(start, base, max_points=120, sample_interval_sec=10)
+        self.assertEqual(post["db_coverage"]["total_samples"], 1500)
+
+    def test_enforcer_persists_history_at_10s_bucket_cadence_and_warms_on_restart(self):
+        base = (int(time.time()) // 10) * 10
+        gpu_sample = {"available": True, "name": "NVIDIA GB10", "util_percent": 33, "mem_util_percent": 12, "temp_c": 48, "power_w": 18.5, "clock_mhz": 900, "compute_apps": []}
+        with mock.patch("enforcer.daemon.get_active_loginctl_users", return_value={}), \
+             mock.patch("enforcer.daemon.get_gpu_status", return_value=gpu_sample), \
+             mock.patch("enforcer.daemon.apply_gpu_acls", return_value=(True, "ok")), \
+             mock.patch("enforcer.daemon.get_system_stats", return_value={"cpu_count": 20, "load1": 1.0, "mem_total_gb": 120.0, "mem_used_gb": 24.0}), \
+             mock.patch("enforcer.daemon.get_cpu_freq_ghz", return_value=2.4), \
+             mock.patch("enforcer.daemon.get_host_sensors", return_value={"cpu_temp_c": 45.0, "nvme_temp_c": 36.0, "cpu_power_w": None, "fan_rpm": 2200}), \
+             mock.patch("enforcer.daemon.read_proc_stat_totals", return_value=(1000, 800)), \
+             mock.patch("enforcer.daemon.get_all_user_slice_usage", return_value={}):
+            self.daemon.collect_metrics_sample(now=base + 1)
+            self.daemon.collect_metrics_sample(now=base + 4)   # same 10s bucket -> skipped
+            self.daemon.collect_metrics_sample(now=base + 7)   # same 10s bucket -> skipped
+            self.daemon.collect_metrics_sample(now=base + 10)  # next 10s bucket -> persisted
+            self.daemon.collect_metrics_sample(now=base + 20)  # next 10s bucket -> persisted
+
+        res = ms_mod.query_metrics_history(base, base + 30, max_points=100, sample_interval_sec=10)
+        self.assertEqual(res["raw_count"], 3)
+        self.assertEqual([p["ts"] for p in res["points"]], [base + 1, base + 10, base + 20])
+        self.assertEqual(len(self.daemon._metrics_history), 5)
+
+        # New daemon instance warms in-memory ring buffer from metrics.db
+        restarted = EnforcerDaemon()
+        self.assertEqual(len(restarted._metrics_history), 3)
+        self.assertEqual(restarted._metrics_history[-1]["gpu_util"], 33)
+
+    def test_reservation_actual_bounds_backfill_and_early_end_tracking(self):
+        # Create a legacy-like DB scenario missing actual_start_ts / actual_end_ts / end_reason
+        base = int(time.time())
+        with db_mod.db_session(immediate=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO reservations
+                (username, start_ts, end_ts, purpose, status, requires_over48h, approved_by, actual_start_ts, actual_end_ts, end_reason, created_at, updated_at)
+                VALUES
+                  ('alice', ?, ?, 'done', 'completed', 0, 'auto', NULL, NULL, '', ?, ?),
+                  ('alice', ?, ?, 'idle', 'cancelled_idle', 0, 'auto', NULL, NULL, '', ?, ?),
+                  ('alice', ?, ?, 'early', 'cancelled', 0, 'auto', NULL, NULL, '', ?, ?),
+                  ('alice', ?, ?, 'unused', 'cancelled', 0, 'auto', NULL, NULL, '', ?, ?)
+                """,
+                (
+                    base - 20000, base - 16400, base - 20000, base - 16400,
+                    base - 14000, base - 6800, base - 14000, base - 10400,
+                    base - 6000, base - 2400, base - 6000, base - 4200,
+                    base - 2000, base + 1600, base - 2000, base - 1900,
+                ),
+            )
+            early_id = conn.execute("SELECT id FROM reservations WHERE purpose='early'").fetchone()["id"]
+            unused_id = conn.execute("SELECT id FROM reservations WHERE purpose='unused'").fetchone()["id"]
+            db_mod.log_audit(conn, "alice", "reservation_cancel", f"res#{early_id}", "owner=alice was_active=True")
+            db_mod.log_audit(conn, "alice", "reservation_cancel", f"res#{unused_id}", "owner=alice was_active=False")
+
+        # Re-run idempotent init_db backfill
+        db_mod.init_db(cfg_mod.load_config(force_reload=True))
+        with db_mod.db_session() as conn:
+            rows = {r["purpose"]: dict(r) for r in conn.execute("SELECT * FROM reservations").fetchall()}
+
+        self.assertEqual(rows["done"]["actual_start_ts"], base - 20000)
+        self.assertEqual(rows["done"]["actual_end_ts"], base - 16400)
+        self.assertEqual(rows["done"]["end_reason"], "completed")
+
+        self.assertEqual(rows["idle"]["actual_start_ts"], base - 14000)
+        self.assertEqual(rows["idle"]["actual_end_ts"], base - 10400)
+        self.assertEqual(rows["idle"]["end_reason"], "gpu_idle_reclaim")
+
+        self.assertEqual(rows["early"]["actual_start_ts"], base - 6000)
+        self.assertEqual(rows["early"]["actual_end_ts"], base - 4200)
+        self.assertEqual(rows["early"]["end_reason"], "user_early_end")
+
+        self.assertIsNone(rows["unused"]["actual_start_ts"])
+        self.assertIsNone(rows["unused"]["actual_end_ts"])
+
+        # Enrich helper uses actual bounds for early-ended rows
+        enr = db_mod.enrich_reservation_display_bounds(rows["early"])
+        self.assertEqual(enr["display_start_ts"], base - 6000)
+        self.assertEqual(enr["display_end_ts"], base - 4200)
+        self.assertEqual(enr["actual_duration_sec"], 1800)
+        self.assertTrue(enr["is_early_ended"])
 
 
 @unittest.skipUnless(HAS_WEB, "fastapi/uvicorn not installed in this Python environment")
@@ -1666,6 +1805,11 @@ class TestWebAPI(IsolatedEnvMixin, unittest.TestCase):
         self.assertIn("dt-picker-confirm", raw_html)
         self.assertIn("modal-edit-display-name", raw_html)
         self.assertNotIn('type="datetime-local"', raw_html)
+        idx_pw = raw_html.index('id="btn-self-password"')
+        idx_doc = raw_html.index('id="btn-doc-download"')
+        idx_out = raw_html.index('id="btn-logout"')
+        self.assertLess(idx_pw, idx_doc)
+        self.assertLess(idx_doc, idx_out)
 
         st2, info, _ = self._req("GET", "/api/public-info")
         self.assertEqual(st2, 200)
@@ -2158,6 +2302,236 @@ class TestWebAPI(IsolatedEnvMixin, unittest.TestCase):
             self.assertEqual(ov2["active_reservation"]["username"], "alice")
             self.assertEqual(ov2["active_reservation"]["chain_end_ts"], now + 3720)
             self.assertTrue(ov2["me"]["is_currently_booked"])
+
+    def test_admin_metrics_history_and_usage_distribution_api(self):
+        alice_cookie = self._login("alice")
+        admin_cookie = self._login("admin1")
+
+        # Non-admin denied
+        st, _, _ = self._req("GET", "/api/admin/metrics/history", cookie=alice_cookie)
+        self.assertEqual(st, 403)
+        st, _, _ = self._req("GET", "/api/admin/usage-distribution", cookie=alice_cookie)
+        self.assertEqual(st, 403)
+
+        # Invalid range returns 400
+        now = int(time.time())
+        st, _, _ = self._req("GET", f"/api/admin/metrics/history?start_ts={now}&end_ts={now - 10}", cookie=admin_cookie)
+        self.assertEqual(st, 400)
+        st, _, _ = self._req("GET", f"/api/admin/metrics/history?start_ts={now}", cookie=admin_cookie)
+        self.assertEqual(st, 400)
+
+        # Seed metrics DB
+        ms_mod.init_metrics_db()
+        for i in range(12):
+            ms_mod.record_metrics_sample({
+                "ts": now - 600 + i * 10,
+                "cpu_pct": 10.0 + i,
+                "mem_pct": 25.0,
+                "mem_used_gb": 30.0,
+                "cpu_temp": 40.0,
+                "gpu_temp": 42.0,
+                "gpu_power": 15.0 + i,
+                "gpu_util": 50 if i == 5 else 20,
+                "gpu_mem_util": 10,
+                "fan_rpm": 2100,
+                "gpu_clock_mhz": 900,
+            })
+
+        st, hist, _ = self._req("GET", "/api/admin/metrics/history?hours=1", cookie=admin_cookie)
+        self.assertEqual(st, 200)
+        self.assertEqual(hist["raw_count"], 12)
+        self.assertEqual(hist["summary"]["gpu_util_max"], 50)
+        self.assertEqual(hist["retention_days"], 7)
+
+        # Seed reservations: 1 completed, 1 early-ended by user, 1 idle-reclaimed, 1 cancelled before start
+        with db_mod.db_session(immediate=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO reservations
+                (username, start_ts, end_ts, purpose, status, requires_over48h, approved_by, actual_start_ts, actual_end_ts, end_reason, created_at, updated_at)
+                VALUES
+                  ('alice', ?, ?, 'full', 'completed', 0, 'auto', ?, ?, 'completed', ?, ?),
+                  ('alice', ?, ?, 'early', 'cancelled', 0, 'auto', ?, ?, 'user_early_end', ?, ?),
+                  ('bob', ?, ?, 'idle', 'cancelled_idle', 0, 'auto', ?, ?, 'gpu_idle_reclaim', ?, ?),
+                  ('bob', ?, ?, 'unused', 'cancelled', 0, 'auto', NULL, NULL, 'cancelled_before_start', ?, ?)
+                """,
+                (
+                    now - 28800, now - 25200, now - 28800, now - 25200, now - 28800, now - 25200,   # 1h full
+                    now - 21600, now - 14400, now - 21600, now - 18000, now - 21600, now - 18000,   # 2h planned, 1h actual (-1h)
+                    now - 10800, now - 3600,  now - 10800, now - 7200,  now - 10800, now - 7200,    # 2h planned, 1h actual (-1h)
+                    now - 3600,  now,                                    now - 3600,  now - 3500,   # unused
+                ),
+            )
+
+        # Calendar API includes actual-ended cancelled bookings with actual bounds, excludes never-started cancelled
+        st, cal, _ = self._req("GET", f"/api/reservations?start_ts={now - 36000}&end_ts={now + 3600}", cookie=alice_cookie)
+        self.assertEqual(st, 200)
+        by_purpose = {it["purpose"]: it for it in cal["items"]}
+        self.assertIn("early", by_purpose)
+        self.assertNotIn("unused", by_purpose)
+        self.assertEqual(by_purpose["early"]["display_end_ts"], now - 18000)
+        self.assertTrue(by_purpose["early"]["is_early_ended"])
+
+        # Usage distribution API aggregates accurately
+        st, usage, _ = self._req("GET", "/api/admin/usage-distribution?days=1", cookie=admin_cookie)
+        self.assertEqual(st, 200)
+        s = usage["summary"]
+        self.assertAlmostEqual(s["total_actual_hours"], 3.0, places=2)
+        self.assertAlmostEqual(s["total_planned_hours"], 5.0, places=2)
+        self.assertAlmostEqual(s["fulfillment_pct"], 60.0, places=1)
+        self.assertEqual(s["early_ended_count"], 1)
+        self.assertEqual(s["idle_reclaim_count"], 1)
+        self.assertAlmostEqual(s["released_early_hours"], 2.0, places=2)
+        self.assertEqual(s["cancelled_unused_count"], 1)
+        self.assertEqual(s["active_users_count"], 2)
+        users_map = {u["username"]: u for u in usage["by_user"]}
+        self.assertAlmostEqual(users_map["alice"]["actual_hours"], 2.0, places=2)
+        self.assertAlmostEqual(users_map["bob"]["actual_hours"], 1.0, places=2)
+        self.assertTrue(len(usage["daily_buckets"]) >= 1)
+        rec_map = {r["purpose"]: r for r in usage["records"]}
+        self.assertTrue(rec_map["early"]["can_view_metrics"])
+        self.assertFalse(rec_map["unused"]["can_view_metrics"])
+
+        # Live cancel of active reservation populates actual_start_ts/actual_end_ts/end_reason
+        with mock.patch.object(self.app_main, "trigger_enforcer_sync", return_value=True):
+            st, cr, _ = self._req(
+                "POST",
+                "/api/reservations",
+                {"start_ts": now + 60, "end_ts": now + 7200, "purpose": "live-early"},
+                alice_cookie,
+            )
+        self.assertEqual(st, 200)
+        live_id = cr["reservation"]["id"]
+        with db_mod.db_session(immediate=True) as conn:
+            conn.execute(
+                "UPDATE reservations SET status='active', start_ts=?, actual_start_ts=? WHERE id=?",
+                (now - 1200, now - 1200, live_id),
+            )
+        with mock.patch.object(self.app_main, "trigger_enforcer_sync", return_value=True):
+            st, _, _ = self._req("POST", f"/api/reservations/{live_id}/cancel", {}, alice_cookie)
+        self.assertEqual(st, 200)
+        with db_mod.db_session() as conn:
+            row = conn.execute("SELECT actual_start_ts, actual_end_ts, end_reason FROM reservations WHERE id=?", (live_id,)).fetchone()
+        self.assertEqual(row["actual_start_ts"], now - 1200)
+        self.assertIsNotNone(row["actual_end_ts"])
+        self.assertEqual(row["end_reason"], "user_early_end")
+
+    def _multipart_upload(self, path, filename, content_bytes, cookie="", extra_headers=None, content_type_part="application/octet-stream"):
+        boundary = "----SparkTestBoundary7MA4YWxkTrZu0gW"
+        body = (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+            f"Content-Type: {content_type_part}\r\n\r\n"
+        ).encode("utf-8") + content_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+        headers = {
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+            "Content-Length": str(len(body)),
+        }
+        if cookie:
+            headers["Cookie"] = cookie
+        if extra_headers:
+            headers.update(extra_headers)
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.request("POST", path, body=body, headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read()
+        resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+        conn.close()
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except Exception:
+            data = {}
+        return resp.status, data, raw, resp_headers
+
+    def test_manual_document_upload_update_download_delete_and_security(self):
+        alice_cookie = self._login("alice")
+        admin_cookie = self._login("admin1")
+
+        # Empty state
+        st, info, _ = self._req("GET", "/api/manual", cookie=alice_cookie)
+        self.assertEqual(st, 200)
+        self.assertFalse(info["exists"])
+        st, _, _ = self._req_raw("GET", "/api/manual/download", cookie=alice_cookie)
+        self.assertEqual(st, 404)
+
+        # Non-admin blocked on upload/delete; cross-origin upload blocked
+        st, _, _, _ = self._multipart_upload("/api/admin/manual", "guide.pdf", b"%PDF-1.4", cookie=alice_cookie)
+        self.assertEqual(st, 403)
+        st, _, _ = self._req("DELETE", "/api/admin/manual", cookie=alice_cookie)
+        self.assertEqual(st, 403)
+        st, _, _, _ = self._multipart_upload(
+            "/api/admin/manual",
+            "guide.pdf",
+            b"%PDF-1.4",
+            cookie=admin_cookie,
+            extra_headers={"Origin": "http://evil.example"},
+        )
+        self.assertEqual(st, 403)
+
+        # Unsupported extension and empty file rejected
+        st, _, _, _ = self._multipart_upload("/api/admin/manual", "bad.sh", b"echo hi", cookie=admin_cookie)
+        self.assertEqual(st, 400)
+        st, _, _, _ = self._multipart_upload("/api/admin/manual", "empty.pdf", b"", cookie=admin_cookie)
+        self.assertEqual(st, 400)
+
+        # Oversized file rejected with 413
+        with mock.patch.object(self.app_main, "_MANUAL_MAX_BYTES", 16):
+            st, _, _, _ = self._multipart_upload("/api/admin/manual", "big.pdf", b"0123456789ABCDEFG", cookie=admin_cookie)
+        self.assertEqual(st, 413)
+
+        # Admin uploads Chinese-named PDF
+        v1_bytes = b"%PDF-1.4 v1 manual content"
+        st, up1, _, _ = self._multipart_upload("/api/admin/manual", "使用手册_v1.pdf", v1_bytes, cookie=admin_cookie)
+        self.assertEqual(st, 200)
+        self.assertTrue(up1["ok"])
+        self.assertFalse(up1["replaced"])
+        self.assertEqual(up1["manual"]["filename"], "使用手册_v1.pdf")
+
+        # User queries meta & downloads exact bytes with UTF-8 Content-Disposition & no-store
+        st, meta, _ = self._req("GET", "/api/manual", cookie=alice_cookie)
+        self.assertEqual(st, 200)
+        self.assertTrue(meta["exists"])
+        self.assertEqual(meta["filename"], "使用手册_v1.pdf")
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.request("GET", "/api/manual/download", headers={"Cookie": alice_cookie})
+        resp = conn.getresponse()
+        dl1 = resp.read()
+        dl_headers = {k.lower(): v for k, v in resp.getheaders()}
+        conn.close()
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(dl1, v1_bytes)
+        self.assertEqual(dl_headers.get("cache-control"), "no-store")
+        cd = dl_headers.get("content-disposition", "")
+        self.assertIn("attachment;", cd)
+        self.assertIn("filename*=UTF-8''", cd)
+
+        # Admin replaces with v2 PDF
+        v2_bytes = b"%PDF-1.4 v2 updated manual content!"
+        st, up2, _, _ = self._multipart_upload("/api/admin/manual", "使用手册_v2.pdf", v2_bytes, cookie=admin_cookie)
+        self.assertEqual(st, 200)
+        self.assertTrue(up2["replaced"])
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.request("GET", "/api/manual/download", headers={"Cookie": alice_cookie})
+        resp = conn.getresponse()
+        dl2 = resp.read()
+        conn.close()
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(dl2, v2_bytes)
+
+        # Admin deletes document
+        st, del_resp, _ = self._req("DELETE", "/api/admin/manual", cookie=admin_cookie)
+        self.assertEqual(st, 200)
+        self.assertTrue(del_resp["deleted"])
+        st, info2, _ = self._req("GET", "/api/manual", cookie=alice_cookie)
+        self.assertEqual(st, 200)
+        self.assertFalse(info2["exists"])
+        st, _, _ = self._req_raw("GET", "/api/manual/download", cookie=alice_cookie)
+        self.assertEqual(st, 404)
+
+        # Verify audit actions recorded
+        with db_mod.db_session() as conn:
+            actions = [r["action"] for r in conn.execute("SELECT action FROM audit_logs WHERE action LIKE 'manual_%' ORDER BY id ASC").fetchall()]
+        self.assertEqual(actions, ["manual_upload", "manual_update", "manual_delete"])
 
 
 if __name__ == "__main__":

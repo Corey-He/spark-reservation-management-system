@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Spark GPU 服务器预约系统</title>
-  <link rel="stylesheet" href="/static/style.css?v=20261229m" />
+  <link rel="stylesheet" href="/static/style.css?v=20261230b" />
 </head>
 <body>
   <!-- 登录页：单屏居中 macOS / iCloud 风格 -->
@@ -84,6 +84,7 @@
           </a>
           <span id="whoami-badge" class="user-badge"></span>
           <button id="btn-self-password" type="button" class="btn btn-ghost-subtle btn-sm">改密</button>
+          <button id="btn-doc-download" type="button" class="btn btn-ghost-subtle btn-sm" title="下载服务器使用文档">文档下载</button>
           <button id="btn-logout" type="button" class="btn btn-ghost-subtle btn-sm">退出</button>
         </div>
       </div>
@@ -323,7 +324,6 @@
               </div>
             </aside>
           </div>
-          <div class="chart-tooltip hidden" id="chart-tooltip"></div>
         </section>
 
         <!-- Tab 2: 我的预约（温润象牙 × 苍青 Warm Alabaster & Deep Jade Teal） -->
@@ -403,9 +403,12 @@
           <div class="subtab-bar">
             <div class="chip-group" id="admin-subtab-bar" role="group" aria-label="管理后台子页">
               <button type="button" class="seg-btn active" data-subtab="online">在线与资源</button>
+              <button type="button" class="seg-btn" data-subtab="history">历史监控</button>
+              <button type="button" class="seg-btn" data-subtab="usage">使用分布</button>
               <button type="button" class="seg-btn" data-subtab="approvals">审批与预约 <span id="subtab-pending-pill" class="pill-count hidden">0</span></button>
               <button type="button" class="seg-btn" data-subtab="users">账号管理</button>
               <button type="button" class="seg-btn" data-subtab="audit">审计日志</button>
+              <button type="button" class="seg-btn" data-subtab="manual">文档管理</button>
             </div>
             <button type="button" class="btn btn-pearl btn-sm" id="admin-refresh">刷新</button>
           </div>
@@ -466,7 +469,215 @@
             </div>
           </div>
 
-          <!-- 子页 2: 审批与预约 -->
+          <!-- 子页 2: 历史监控（7 天 10 秒采样持久化曲线） -->
+          <div id="admin-sub-history" class="admin-subpanel hidden">
+            <div class="surface-card history-toolbar">
+              <div class="history-toolbar-left">
+                <div class="chip-group" id="history-range-bar" role="group" aria-label="历史时间范围">
+                  <button type="button" class="seg-btn" data-hours="1">1 小时</button>
+                  <button type="button" class="seg-btn" data-hours="6">6 小时</button>
+                  <button type="button" class="seg-btn" data-hours="12">12 小时</button>
+                  <button type="button" class="seg-btn active" data-hours="24">24 小时</button>
+                  <button type="button" class="seg-btn" data-hours="72">3 天</button>
+                  <button type="button" class="seg-btn" data-hours="168">7 天</button>
+                </div>
+                <div class="history-custom-range">
+                  <input type="hidden" id="hist-start" />
+                  <input type="hidden" id="hist-end" />
+                  <button type="button" class="dt-trigger-btn hist-dt-btn" id="hist-start-trigger" data-dt-target="hist-start" data-dt-mode="history" aria-haspopup="dialog" aria-expanded="false">
+                    <span class="dt-trigger-text" id="hist-start-display">--</span>
+                  </button>
+                  <span class="muted fine-print">至</span>
+                  <button type="button" class="dt-trigger-btn hist-dt-btn" id="hist-end-trigger" data-dt-target="hist-end" data-dt-mode="history" aria-haspopup="dialog" aria-expanded="false">
+                    <span class="dt-trigger-text" id="hist-end-display">--</span>
+                  </button>
+                  <button type="button" class="btn btn-pearl btn-sm" id="btn-hist-apply">查询</button>
+                  <button type="button" class="btn btn-pearl btn-sm hidden" id="btn-hist-reset-zoom">重置缩放</button>
+                </div>
+              </div>
+              <div class="history-toolbar-right">
+                <button type="button" class="btn btn-pearl btn-sm" id="btn-hist-export">导出 CSV</button>
+              </div>
+            </div>
+
+            <div class="history-meta-bar" id="history-meta-bar">
+              <span>正在读取历史采样…</span>
+            </div>
+
+            <div class="history-charts-grid" id="history-charts-grid">
+              <div class="surface-card history-chart-card" data-chart="hist-gpu">
+                <div class="history-chart-head">
+                  <div class="chart-title-line">
+                    <span class="chart-title"><span class="series-dot" style="background:#059669"></span>GPU 使用率</span>
+                    <span class="chart-legend" id="hist-leg-gpu"></span>
+                  </div>
+                  <div class="chart-val-row">
+                    <span class="history-chart-val" id="hist-val-gpu">--</span>
+                    <span class="chart-sub" id="hist-sub-gpu">--</span>
+                  </div>
+                </div>
+                <div class="history-chart-canvas" id="hist-box-gpu"></div>
+              </div>
+
+              <div class="surface-card history-chart-card" data-chart="hist-cpu">
+                <div class="history-chart-head">
+                  <div class="chart-title-line">
+                    <span class="chart-title"><span class="series-dot" style="background:#0284c7"></span>CPU 使用率</span>
+                    <span class="chart-legend" id="hist-leg-cpu"></span>
+                  </div>
+                  <div class="chart-val-row">
+                    <span class="history-chart-val" id="hist-val-cpu">--</span>
+                    <span class="chart-sub" id="hist-sub-cpu">--</span>
+                  </div>
+                </div>
+                <div class="history-chart-canvas" id="hist-box-cpu"></div>
+              </div>
+
+              <div class="surface-card history-chart-card" data-chart="hist-temp">
+                <div class="history-chart-head">
+                  <div class="chart-title-line">
+                    <span class="chart-title">温度</span>
+                    <span class="chart-legend" id="hist-leg-temp"></span>
+                  </div>
+                  <div class="chart-val-row">
+                    <span class="history-chart-val" id="hist-val-temp">--</span>
+                    <span class="chart-sub" id="hist-sub-temp">--</span>
+                  </div>
+                </div>
+                <div class="history-chart-canvas" id="hist-box-temp"></div>
+              </div>
+
+              <div class="surface-card history-chart-card" data-chart="hist-power">
+                <div class="history-chart-head">
+                  <div class="chart-title-line">
+                    <span class="chart-title">实时功耗</span>
+                    <span class="chart-legend" id="hist-leg-power"></span>
+                  </div>
+                  <div class="chart-val-row">
+                    <span class="history-chart-val" id="hist-val-power">--</span>
+                    <span class="chart-sub" id="hist-sub-power">--</span>
+                  </div>
+                </div>
+                <div class="history-chart-canvas" id="hist-box-power"></div>
+              </div>
+
+              <div class="surface-card history-chart-card" data-chart="hist-mem">
+                <div class="history-chart-head">
+                  <div class="chart-title-line">
+                    <span class="chart-title"><span class="series-dot" style="background:#4f46e5"></span>统一内存</span>
+                    <span class="chart-legend" id="hist-leg-mem"></span>
+                  </div>
+                  <div class="chart-val-row">
+                    <span class="history-chart-val" id="hist-val-mem">--</span>
+                    <span class="chart-sub" id="hist-sub-mem">--</span>
+                  </div>
+                </div>
+                <div class="history-chart-canvas" id="hist-box-mem"></div>
+              </div>
+
+              <div class="surface-card history-chart-card" data-chart="hist-fan">
+                <div class="history-chart-head">
+                  <div class="chart-title-line">
+                    <span class="chart-title"><span class="series-dot" style="background:#0d9488"></span>风扇转速</span>
+                    <span class="chart-legend" id="hist-leg-fan"></span>
+                  </div>
+                  <div class="chart-val-row">
+                    <span class="history-chart-val" id="hist-val-fan">--</span>
+                    <span class="chart-sub" id="hist-sub-fan">--</span>
+                  </div>
+                </div>
+                <div class="history-chart-canvas" id="hist-box-fan"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 子页 3: 使用分布（实际预约占用 vs 计划时段） -->
+          <div id="admin-sub-usage" class="admin-subpanel hidden">
+            <div class="surface-card usage-toolbar">
+              <div class="chip-group" id="usage-range-bar" role="group" aria-label="统计范围">
+                <button type="button" class="seg-btn" data-days="1">近 24 小时</button>
+                <button type="button" class="seg-btn active" data-days="7">近 7 天</button>
+                <button type="button" class="seg-btn" data-days="14">近 14 天</button>
+                <button type="button" class="seg-btn" data-days="30">近 30 天</button>
+              </div>
+              <div class="usage-legend">
+                <span><i class="usage-swatch actual"></i>实际占用</span>
+                <span><i class="usage-swatch active"></i>进行中</span>
+                <span><i class="usage-swatch released"></i>提前释放</span>
+              </div>
+            </div>
+
+            <div class="kpi-row kpi-row-compact mt-12">
+              <div class="surface-card kpi-card-compact kpi-tone-green">
+                <div class="kpi-top"><span class="card-label">实际总占用</span></div>
+                <div class="card-value" id="usage-kpi-actual">--</div>
+                <div class="card-sub" id="usage-kpi-actual-sub">--</div>
+              </div>
+              <div class="surface-card kpi-card-compact kpi-tone-indigo">
+                <div class="kpi-top"><span class="card-label">履约率</span></div>
+                <div class="card-value" id="usage-kpi-fulfill">--</div>
+                <div class="card-sub" id="usage-kpi-fulfill-sub">--</div>
+              </div>
+              <div class="surface-card kpi-card-compact kpi-tone-amber">
+                <div class="kpi-top"><span class="card-label">提前结束 / 闲置回收</span></div>
+                <div class="card-value" id="usage-kpi-early">--</div>
+                <div class="card-sub" id="usage-kpi-early-sub">--</div>
+              </div>
+              <div class="surface-card kpi-card-compact kpi-tone-teal">
+                <div class="kpi-top"><span class="card-label">实际使用人数</span></div>
+                <div class="card-value" id="usage-kpi-users">--</div>
+                <div class="card-sub" id="usage-kpi-users-sub">--</div>
+              </div>
+            </div>
+
+            <div class="usage-split-grid mt-12">
+              <div class="surface-card panel usage-panel">
+                <div class="panel-head">
+                  <h2>每日实际占用时间轴</h2>
+                  <span class="fine-print muted">悬停查看每段详情</span>
+                </div>
+                <div class="usage-axis-row">
+                  <span class="usage-axis-spacer"></span>
+                  <div class="usage-axis-ticks">
+                    <span>00:00</span><span>06:00</span><span>12:00</span><span>18:00</span><span>24:00</span>
+                  </div>
+                  <span class="usage-axis-end">时长</span>
+                </div>
+                <div class="usage-daily-timeline" id="usage-daily-timeline"></div>
+              </div>
+
+              <div class="surface-card panel usage-panel">
+                <div class="panel-head">
+                  <h2>用户实际占用分布</h2>
+                  <span class="fine-print muted">按实际小时数排序</span>
+                </div>
+                <div class="usage-user-list" id="usage-user-list"></div>
+              </div>
+            </div>
+
+            <div class="surface-card panel mt-12">
+              <div class="panel-head">
+                <h2>计划 vs 实际占用明细</h2>
+                <div class="chip-group" id="usage-record-filter" role="group" aria-label="明细筛选">
+                  <button type="button" class="seg-btn active" data-usage-filter="all">全部</button>
+                  <button type="button" class="seg-btn" data-usage-filter="early">提前结束与回收</button>
+                  <button type="button" class="seg-btn" data-usage-filter="occupied">已占用</button>
+                </div>
+              </div>
+              <div class="table-wrap usage-table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>编号</th><th>预约人员</th><th>原计划时段</th><th>实际占用时段</th><th>计划 / 实际</th><th>释放差值</th><th>结局</th><th>曲线</th>
+                    </tr>
+                  </thead>
+                  <tbody id="usage-records-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <!-- 子页 4: 审批与预约 -->
           <div id="admin-sub-approvals" class="admin-subpanel hidden">
             <div class="surface-card panel">
               <div class="panel-head">
@@ -568,8 +779,42 @@
               </div>
             </details>
           </div>
+
+          <!-- 子页 5: 文档管理（上传 / 更新 / 删除顶栏下载文档） -->
+          <div id="admin-sub-manual" class="admin-subpanel hidden">
+            <div class="manual-admin-layout">
+              <div class="surface-card panel manual-current-card">
+                <div class="panel-head">
+                  <h2>当前使用文档</h2>
+                  <span class="fine-print muted">对应顶栏「文档下载」按钮</span>
+                </div>
+                <div id="admin-manual-status" class="manual-status-body">
+                  <div class="muted">正在读取文档状态…</div>
+                </div>
+              </div>
+
+              <div class="surface-card panel manual-upload-card">
+                <div class="panel-head">
+                  <h2 id="admin-manual-upload-title">上传或更新文档</h2>
+                  <span class="fine-print muted">最大 50 MB</span>
+                </div>
+                <div id="admin-manual-dropzone" class="manual-dropzone" tabindex="0" role="button" aria-label="选择或拖入要上传的文档">
+                  <input id="admin-manual-file" type="file" class="hidden" accept=".pdf,.md,.txt,.doc,.docx,.ppt,.pptx,.xls,.xlsx,.zip,.html" />
+                  <div class="manual-dropzone-title">点击选择文件，或将文档拖入此处</div>
+                  <div class="fine-print muted">支持 PDF、Word、PPT、Excel、Markdown、TXT、HTML、ZIP</div>
+                  <div id="admin-manual-selected" class="manual-selected hidden"></div>
+                </div>
+                <div id="admin-manual-error" class="error-msg hidden"></div>
+                <div class="manual-upload-actions">
+                  <button type="button" class="btn btn-primary btn-sm" id="btn-admin-manual-upload" disabled>上传文档</button>
+                  <button type="button" class="btn btn-pearl btn-sm hidden" id="btn-admin-manual-clear">清除选择</button>
+                </div>
+              </div>
+            </div>
+          </div>
         </section>
 
+        <div class="chart-tooltip hidden" id="chart-tooltip"></div>
       </div>
     </main>
   </div>
@@ -831,6 +1076,6 @@
   </div>
 
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
-  <script src="/static/app.js?v=20261229o"></script>
+  <script src="/static/app.js?v=20261230b"></script>
 </body>
 </html>

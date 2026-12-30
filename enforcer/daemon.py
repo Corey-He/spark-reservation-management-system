@@ -40,6 +40,12 @@ from common.db import (
     run_db_maintenance,
     sync_existing_human_users,
 )
+from common.metrics_store import (
+    init_metrics_db,
+    load_recent_metrics_samples,
+    prune_metrics_history,
+    record_metrics_sample,
+)
 from common.sysops import (
     apply_gpu_acls,
     apply_slice_limits,
@@ -113,6 +119,12 @@ class EnforcerDaemon:
         self.cfg = load_config(force_reload=True)
         self.cfg_mtime_ns = get_config_mtime_ns()
         init_db(self.cfg)
+        try:
+            init_metrics_db()
+            warm_samples = load_recent_metrics_samples(int(time.time()) - 900, limit=360)
+        except Exception as e:
+            print(f"[enforcer] metrics store init/warm error: {e}", flush=True)
+            warm_samples = []
         self.notifier = NotificationService(self.cfg)
         self.stop_event = threading.Event()
         self.wake_event = threading.Event()
@@ -130,7 +142,8 @@ class EnforcerDaemon:
         self._conda_recovery_started: set = set()
         self._prev_cpu_totals: Optional[Tuple[int, int]] = None
         self._prev_user_cpu: Dict[int, Tuple[int, float]] = {}
-        self._metrics_history: Deque[Dict[str, Any]] = deque(maxlen=360)
+        self._metrics_history: Deque[Dict[str, Any]] = deque(warm_samples, maxlen=360)
+        self._last_history_bucket: Optional[int] = None
 
     def _read_last_slurm_chain(self) -> Tuple[Optional[str], Optional[int]]:
         state_path = get_slurm_state_path()
@@ -162,7 +175,7 @@ class EnforcerDaemon:
         mtime = self._get_metrics_touch_mtime()
         if mtime is not None and (ts - mtime) <= tc["active_window"]:
             return tc["active_interval"]
-        return tc["idle_interval"]
+        return min(tc["idle_interval"], tc["history_interval"])
 
     def _reload_config_if_changed(self, force: bool = False) -> None:
         cur_mtime = get_config_mtime_ns()
@@ -420,7 +433,15 @@ class EnforcerDaemon:
             ).fetchall()
             for r in expired_active:
                 conn.execute(
-                    "UPDATE reservations SET status='completed', updated_at=? WHERE id=?",
+                    """
+                    UPDATE reservations
+                    SET status='completed',
+                        actual_start_ts=COALESCE(actual_start_ts, start_ts),
+                        actual_end_ts=end_ts,
+                        end_reason='completed',
+                        updated_at=?
+                    WHERE id=?
+                    """,
                     (now, r["id"]),
                 )
                 log_audit(conn, "enforcer", "booking_expired", r["username"], f"res#{r['id']}")
@@ -434,9 +455,15 @@ class EnforcerDaemon:
                     (active_chk["username"],),
                 ).fetchone()
                 if not owner_row or int(owner_row["disabled"]) == 1:
+                    act_s = int(active_chk["actual_start_ts"] if active_chk.get("actual_start_ts") is not None else active_chk["start_ts"])
+                    act_e = min(int(active_chk["end_ts"]), max(act_s, now))
                     conn.execute(
-                        "UPDATE reservations SET status='cancelled', updated_at=? WHERE id=?",
-                        (now, active_chk["id"]),
+                        """
+                        UPDATE reservations
+                        SET status='cancelled', actual_start_ts=?, actual_end_ts=?, end_reason='user_disabled', updated_at=?
+                        WHERE id=?
+                        """,
+                        (act_s, act_e, now, active_chk["id"]),
                     )
                     log_audit(
                         conn,
@@ -485,9 +512,15 @@ class EnforcerDaemon:
                     if prev_cont is not None:
                         carry_idle = int(prev_cont.get("idle_seconds") or 0)
                         carry_warned = int(prev_cont.get("warned_5h") or 0)
+                        act_start_val = min(int(r["end_ts"]), now)
                         conn.execute(
-                            "UPDATE reservations SET status='active', idle_seconds=?, warned_5h=?, updated_at=? WHERE id=?",
-                            (carry_idle, carry_warned, now, r["id"]),
+                            """
+                            UPDATE reservations
+                            SET status='active', idle_seconds=?, warned_5h=?,
+                                actual_start_ts=?, actual_end_ts=NULL, end_reason='', updated_at=?
+                            WHERE id=?
+                            """,
+                            (carry_idle, carry_warned, act_start_val, now, r["id"]),
                         )
                         log_audit(conn, "enforcer", "booking_activated", r["username"], f"res#{r['id']} continued_from=res#{prev_cont['id']}")
                         notify_queue.append((
@@ -505,9 +538,15 @@ class EnforcerDaemon:
                             f"连续预约 #{r['id']} 已无缝衔接（至 {_fmt_ts(r['end_ts'])}），GPU 与运行中任务已持续保留。",
                         ))
                     else:
+                        act_start_val = min(int(r["end_ts"]), now)
                         conn.execute(
-                            "UPDATE reservations SET status='active', idle_seconds=0, warned_5h=0, updated_at=? WHERE id=?",
-                            (now, r["id"]),
+                            """
+                            UPDATE reservations
+                            SET status='active', idle_seconds=0, warned_5h=0,
+                                actual_start_ts=?, actual_end_ts=NULL, end_reason='', updated_at=?
+                            WHERE id=?
+                            """,
+                            (act_start_val, now, r["id"]),
                         )
                         log_audit(conn, "enforcer", "booking_activated", r["username"], f"res#{r['id']}")
                         notify_queue.append((
@@ -547,9 +586,16 @@ class EnforcerDaemon:
                     new_warned = int(active_res["warned_5h"]) if is_idle else 0
 
                 if gpu_available and new_idle >= idle_cancel_sec:
+                    act_s = int(active_res["actual_start_ts"] if active_res.get("actual_start_ts") is not None else active_res["start_ts"])
+                    act_e = min(int(active_res["end_ts"]), max(act_s, now))
                     conn.execute(
-                        "UPDATE reservations SET status='cancelled_idle', idle_seconds=?, updated_at=? WHERE id=?",
-                        (new_idle, now, active_res["id"]),
+                        """
+                        UPDATE reservations
+                        SET status='cancelled_idle', idle_seconds=?,
+                            actual_start_ts=?, actual_end_ts=?, end_reason='gpu_idle_reclaim', updated_at=?
+                        WHERE id=?
+                        """,
+                        (new_idle, act_s, act_e, now, active_res["id"]),
                     )
                     log_audit(
                         conn,
@@ -975,6 +1021,8 @@ class EnforcerDaemon:
                         audit_retention_days=audit_days,
                     )
                 checkpoint_wal()
+                hist_days = get_telemetry_config(self.cfg)["history_retention_days"]
+                prune_metrics_history(now=now, retention_days=hist_days)
             except Exception as e:
                 print(f"[enforcer] db maintenance error: {e}", flush=True)
 
@@ -1085,6 +1133,14 @@ class EnforcerDaemon:
             "gpu_clock_mhz": gpu.get("clock_mhz"),
         }
         self._metrics_history.append(sample)
+        hist_interval = get_telemetry_config(self.cfg)["history_interval"]
+        hist_bucket = ts // hist_interval
+        if self._last_history_bucket is None or hist_bucket > self._last_history_bucket:
+            try:
+                record_metrics_sample(sample)
+                self._last_history_bucket = hist_bucket
+            except Exception as e:
+                print(f"[enforcer] metrics persist error: {e}", flush=True)
 
         payload: Dict[str, Any] = {
             "updated_at": ts,

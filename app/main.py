@@ -2,6 +2,8 @@ import base64
 import hashlib
 import hmac
 import json
+import os
+import re
 import sys
 import threading
 import time
@@ -9,23 +11,25 @@ from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Tuple
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
-from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, File, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from common.config import (
     get_contiguous_gap_seconds,
+    get_manual_dir,
     get_metrics_json_path,
     get_metrics_touch_path,
     get_slurm_default_account,
     get_status_json_path,
+    get_telemetry_config,
     get_web_public_url,
     load_config,
     load_session_key,
@@ -36,6 +40,7 @@ from common.db import (
     cancel_user_reservations,
     complete_expired_active,
     db_session,
+    enrich_reservation_display_bounds,
     find_slot_conflict,
     find_user_pending_overlap,
     get_effective_active_reservation,
@@ -46,6 +51,7 @@ from common.db import (
     sync_existing_human_users,
     upsert_user_meta,
 )
+from common.metrics_store import query_metrics_history
 from common.sysops import (
     apply_slice_limits,
     conda_provisioning_available,
@@ -229,6 +235,55 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="spark-booking", docs_url=None, redoc_url=None, lifespan=lifespan)
 
 _MUTATING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+_MULTIPART_ALLOWED_PATHS = {"/api/admin/manual"}
+
+_MANUAL_ALLOWED_EXTS = {
+    ".pdf", ".md", ".txt", ".doc", ".docx",
+    ".ppt", ".pptx", ".xls", ".xlsx", ".zip", ".html",
+}
+_MANUAL_MAX_BYTES = 50 * 1024 * 1024
+_MANUAL_BIN_NAME = "current.bin"
+_MANUAL_META_NAME = "meta.json"
+
+
+def _sanitize_manual_filename(raw: Optional[str]) -> Tuple[str, str]:
+    name = str(raw or "").strip()
+    name = name.replace("\\", "/").rsplit("/", 1)[-1]
+    name = re.sub(r'[\x00-\x1f\x7f"<>|:*?]+', "", name)
+    name = " ".join(name.split())
+    if not name or name in (".", ".."):
+        raise HTTPException(status_code=400, detail="无效的文件名")
+    ext = Path(name).suffix.lower()
+    if ext not in _MANUAL_ALLOWED_EXTS:
+        allowed_txt = "、".join(sorted(e.lstrip(".") for e in _MANUAL_ALLOWED_EXTS))
+        raise HTTPException(status_code=400, detail=f"不支持的文件类型（仅支持：{allowed_txt}）")
+    if len(name) > 180:
+        stem = Path(name).stem[: 180 - len(ext)]
+        name = f"{stem}{ext}"
+    return name, ext
+
+
+def _read_manual_meta() -> Optional[Dict[str, Any]]:
+    manual_dir = get_manual_dir()
+    meta_path = manual_dir / _MANUAL_META_NAME
+    bin_path = manual_dir / _MANUAL_BIN_NAME
+    try:
+        if not meta_path.is_file() or not bin_path.is_file():
+            return None
+        data = json.loads(meta_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or not data.get("filename"):
+            return None
+        return data
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _build_content_disposition(filename: str) -> str:
+    ext = Path(filename).suffix.lower()
+    ascii_stem = "".join(c if (32 <= ord(c) < 127 and c not in '"\\;') else "_" for c in Path(filename).stem).strip("._ ")
+    fallback = f"{ascii_stem or 'manual'}{ext}"
+    encoded = quote(filename, safe="")
+    return f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}"
 
 
 @app.middleware("http")
@@ -260,7 +315,12 @@ async def security_and_csrf_middleware(request: Request, call_next):
         content_type = (request.headers.get("content-type") or "").strip()
         if has_body and content_type:
             media_type = content_type.split(";", 1)[0].strip().lower()
-            if media_type != "application/json":
+            allowed_media = (
+                ("application/json", "multipart/form-data")
+                if request.method == "POST" and request.url.path in _MULTIPART_ALLOWED_PATHS
+                else ("application/json",)
+            )
+            if media_type not in allowed_media:
                 return JSONResponse(status_code=415, content={"detail": "仅接受 application/json 请求体"})
 
     response = await call_next(request)
@@ -731,13 +791,31 @@ def list_reservations(
                 SELECT r.*, COALESCE(u.display_name, '') AS display_name
                 FROM reservations r
                 LEFT JOIN users_meta u ON u.username = r.username
-                WHERE r.start_ts < ? AND r.end_ts > ?
-                  AND r.status IN ('active', 'approved', 'pending_approval', 'completed', 'cancelled_idle')
-                ORDER BY r.start_ts ASC LIMIT 2000
+                WHERE (
+                    r.status IN ('active', 'approved', 'pending_approval', 'completed', 'cancelled_idle')
+                    OR (
+                        r.status='cancelled'
+                        AND r.actual_start_ts IS NOT NULL
+                        AND r.actual_end_ts IS NOT NULL
+                        AND r.actual_end_ts > r.actual_start_ts
+                    )
+                )
+                AND COALESCE(r.actual_start_ts, r.start_ts) < ?
+                AND (
+                    CASE
+                        WHEN r.status IN ('completed', 'cancelled_idle', 'cancelled')
+                             AND r.actual_start_ts IS NOT NULL
+                             AND r.actual_end_ts IS NOT NULL
+                             AND r.actual_end_ts > r.actual_start_ts
+                        THEN r.actual_end_ts
+                        ELSE r.end_ts
+                    END
+                ) > ?
+                ORDER BY COALESCE(r.actual_start_ts, r.start_ts) ASC LIMIT 2000
                 """,
                 (end_ts, start_ts),
             ).fetchall()
-    return {"items": [dict(r) for r in rows]}
+    return {"items": [enrich_reservation_display_bounds(dict(r)) for r in rows]}
 
 
 @app.post("/api/reservations")
@@ -824,13 +902,14 @@ def create_reservation(body: CreateReservationReq, user: Dict[str, Any] = Depend
             requires_over = 0
             approved_by = "auto"
 
+        actual_start_val = eff_start if status == "active" else None
         cur = conn.execute(
             """
             INSERT INTO reservations
-            (username, start_ts, end_ts, purpose, status, requires_over48h, approved_by, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (username, start_ts, end_ts, purpose, status, requires_over48h, approved_by, actual_start_ts, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (user["username"], eff_start, end_ts, purpose, status, requires_over, approved_by, now, now),
+            (user["username"], eff_start, end_ts, purpose, status, requires_over, approved_by, actual_start_val, now, now),
         )
         res_id = cur.lastrowid
         log_audit(
@@ -889,10 +968,23 @@ def cancel_reservation(res_id: int, user: Dict[str, Any] = Depends(get_current_u
         if row["status"] not in ("pending_approval", "approved", "active"):
             raise HTTPException(status_code=400, detail="当前状态无法取消")
         was_active = row["status"] == "active"
-        conn.execute(
-            "UPDATE reservations SET status='cancelled', updated_at=? WHERE id=?",
-            (now, res_id),
-        )
+        if was_active:
+            act_s = int(row["actual_start_ts"] if row["actual_start_ts"] is not None else row["start_ts"])
+            act_e = min(int(row["end_ts"]), max(act_s, now))
+            end_reason = "user_early_end" if row["username"] == user["username"] else "admin_force_cancel"
+            conn.execute(
+                """
+                UPDATE reservations
+                SET status='cancelled', actual_start_ts=?, actual_end_ts=?, end_reason=?, updated_at=?
+                WHERE id=?
+                """,
+                (act_s, act_e, end_reason, now, res_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE reservations SET status='cancelled', end_reason='cancelled_before_start', updated_at=? WHERE id=?",
+                (now, res_id),
+            )
         log_audit(conn, user["username"], "reservation_cancel", f"res#{res_id}", f"owner={row['username']} was_active={was_active}")
         owner = row["username"]
 
@@ -948,9 +1040,15 @@ def admin_approve(res_id: int, admin: Dict[str, Any] = Depends(require_admin)):
             )
         new_status = "active" if int(row["start_ts"]) <= now < int(row["end_ts"]) else "approved"
         if new_status == "active":
+            act_start_val = min(int(row["end_ts"]), now)
             conn.execute(
-                "UPDATE reservations SET status=?, approved_by=?, idle_seconds=0, warned_5h=0, updated_at=? WHERE id=?",
-                (new_status, admin["username"], now, res_id),
+                """
+                UPDATE reservations
+                SET status=?, approved_by=?, idle_seconds=0, warned_5h=0,
+                    actual_start_ts=?, actual_end_ts=NULL, end_reason='', updated_at=?
+                WHERE id=?
+                """,
+                (new_status, admin["username"], act_start_val, now, res_id),
             )
         else:
             conn.execute(
@@ -1529,3 +1627,516 @@ def admin_notify_config(admin: Dict[str, Any] = Depends(require_admin)):
 def admin_notify_test(admin: Dict[str, Any] = Depends(require_admin)):
     sent, resp = _get_notifier().send_test(admin["username"])
     return {"ok": True, "sent": sent, "response": resp}
+
+
+@app.get("/api/manual")
+def get_manual_info(user: Dict[str, Any] = Depends(get_current_user)):
+    meta = _read_manual_meta()
+    if not meta:
+        return {"exists": False}
+    return {"exists": True, **meta}
+
+
+@app.get("/api/manual/download")
+def download_manual(user: Dict[str, Any] = Depends(get_current_user)):
+    meta = _read_manual_meta()
+    if not meta:
+        raise HTTPException(status_code=404, detail="管理员暂未上传使用文档")
+    bin_path = get_manual_dir() / _MANUAL_BIN_NAME
+    return FileResponse(
+        str(bin_path),
+        media_type="application/octet-stream",
+        headers={
+            "Content-Disposition": _build_content_disposition(str(meta["filename"])),
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@app.post("/api/admin/manual")
+async def admin_upload_manual(
+    file: UploadFile = File(...),
+    admin: Dict[str, Any] = Depends(require_admin),
+):
+    safe_name, _ = _sanitize_manual_filename(file.filename)
+    manual_dir = get_manual_dir()
+    manual_dir.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        try:
+            os.chmod(manual_dir, 0o750)
+        except OSError:
+            pass
+
+    bin_path = manual_dir / _MANUAL_BIN_NAME
+    meta_path = manual_dir / _MANUAL_META_NAME
+    tmp_bin = manual_dir / f"{_MANUAL_BIN_NAME}.tmp"
+    tmp_meta = manual_dir / f"{_MANUAL_META_NAME}.tmp"
+
+    hasher = hashlib.sha256()
+    total_size = 0
+    chunk_size = 256 * 1024
+    try:
+        with tmp_bin.open("wb") as out_f:
+            while True:
+                chunk = await file.read(chunk_size)
+                if not chunk:
+                    break
+                total_size += len(chunk)
+                if total_size > _MANUAL_MAX_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"文件过大，最大支持 {max(1, _MANUAL_MAX_BYTES // (1024 * 1024))} MB",
+                    )
+                hasher.update(chunk)
+                out_f.write(chunk)
+        if total_size == 0:
+            raise HTTPException(status_code=400, detail="上传文件不能为空")
+
+        if os.name == "posix":
+            try:
+                os.chmod(tmp_bin, 0o600)
+            except OSError:
+                pass
+
+        replaced = _read_manual_meta() is not None
+        digest = hasher.hexdigest()
+        now = int(time.time())
+        meta = {
+            "filename": safe_name,
+            "size_bytes": total_size,
+            "sha256": digest,
+            "uploaded_by": admin["username"],
+            "uploaded_by_display": _user_label(admin["username"], admin.get("display_name")),
+            "uploaded_at": now,
+        }
+        tmp_meta.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        if os.name == "posix":
+            try:
+                os.chmod(tmp_meta, 0o600)
+            except OSError:
+                pass
+        os.replace(tmp_bin, bin_path)
+        os.replace(tmp_meta, meta_path)
+    except HTTPException:
+        for p in (tmp_bin, tmp_meta):
+            try:
+                if p.exists():
+                    p.unlink()
+            except OSError:
+                pass
+        raise
+    except Exception as e:
+        for p in (tmp_bin, tmp_meta):
+            try:
+                if p.exists():
+                    p.unlink()
+            except OSError:
+                pass
+        raise HTTPException(status_code=500, detail=f"保存文档失败：{e}")
+    finally:
+        await file.close()
+
+    with db_session(immediate=True) as conn:
+        log_audit(
+            conn,
+            admin["username"],
+            "manual_update" if replaced else "manual_upload",
+            safe_name,
+            f"size={total_size} sha256={digest[:12]}",
+        )
+    return {"ok": True, "replaced": replaced, "manual": meta}
+
+
+@app.delete("/api/admin/manual")
+def admin_delete_manual(admin: Dict[str, Any] = Depends(require_admin)):
+    meta = _read_manual_meta()
+    if not meta:
+        raise HTTPException(status_code=404, detail="当前没有可删除的文档")
+    manual_dir = get_manual_dir()
+    for name in (_MANUAL_META_NAME, _MANUAL_BIN_NAME, f"{_MANUAL_META_NAME}.tmp", f"{_MANUAL_BIN_NAME}.tmp"):
+        p = manual_dir / name
+        try:
+            if p.exists():
+                p.unlink()
+        except OSError:
+            pass
+    with db_session(immediate=True) as conn:
+        log_audit(conn, admin["username"], "manual_delete", str(meta["filename"]), "")
+    return {"ok": True, "deleted": True, "filename": meta["filename"]}
+
+
+def _merge_intervals(intervals: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
+    valid = sorted((int(s), int(e)) for s, e in intervals if e > s)
+    if not valid:
+        return []
+    merged = [valid[0]]
+    for s, e in valid[1:]:
+        ps, pe = merged[-1]
+        if s <= pe:
+            merged[-1] = (ps, max(pe, e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def _classify_reservation_outcome(row: Dict[str, Any], is_early_ended: bool) -> str:
+    status = str(row.get("status") or "")
+    reason = str(row.get("end_reason") or "")
+    if status == "active":
+        return "active"
+    if status == "completed":
+        return "early_end" if is_early_ended else "completed"
+    if status == "cancelled_idle":
+        return "idle_reclaim"
+    if status == "cancelled":
+        if row.get("actual_start_ts") is not None and row.get("actual_end_ts") is not None and int(row["actual_end_ts"]) > int(row["actual_start_ts"]):
+            if reason == "admin_force_cancel":
+                return "force_cancel"
+            if reason in ("user_disabled", "user_deleted"):
+                return "disabled_stop"
+            return "early_end"
+        return "cancelled_unused"
+    return status or "unknown"
+
+
+@app.get("/api/admin/metrics/history")
+def admin_metrics_history(
+    hours: Optional[float] = None,
+    start_ts: Optional[int] = None,
+    end_ts: Optional[int] = None,
+    max_points: int = 720,
+    admin: Dict[str, Any] = Depends(require_admin),
+):
+    c = load_config()
+    tc = get_telemetry_config(c)
+    retention_days = int(tc["history_retention_days"])
+    sample_interval = int(tc["history_interval"])
+    now = int(time.time())
+
+    if start_ts is not None or end_ts is not None:
+        if start_ts is None or end_ts is None:
+            raise HTTPException(status_code=400, detail="请同时指定 start_ts 与 end_ts")
+        q_start = int(start_ts)
+        q_end = int(end_ts)
+        if q_end <= q_start:
+            raise HTTPException(status_code=400, detail="结束时间必须晚于开始时间")
+        max_span = (retention_days + 1) * 86400
+        if (q_end - q_start) > max_span:
+            q_start = q_end - max_span
+    else:
+        hrs = 24.0 if hours is None else float(hours)
+        hrs = max(1.0 / 60.0, min(float(retention_days * 24), hrs))
+        q_end = now
+        q_start = int(now - hrs * 3600)
+
+    lim = max(60, min(2000, int(max_points)))
+    res = query_metrics_history(
+        q_start,
+        q_end,
+        max_points=lim,
+        sample_interval_sec=sample_interval,
+    )
+
+    snap = _read_metrics_snapshot(max_age_sec=3600)
+    if snap and isinstance(snap.get("hardware"), dict):
+        hardware = snap["hardware"]
+    else:
+        disk_mount = str((c.get("quotas") or {}).get("disk_mount", "/"))
+        sys_stats = get_system_stats(disk_mount)
+        gpu = _read_cached_gpu_snapshot(max_age_sec=120)
+        hardware = {
+            "cpu_count": int(sys_stats.get("cpu_count") or 1),
+            "mem_total_gb": float(sys_stats.get("mem_total_gb") or 0.0),
+            "gpu_name": gpu.get("name", "NVIDIA GB10"),
+            "cpu_power_supported": False,
+        }
+
+    res["hardware"] = hardware
+    res["retention_days"] = retention_days
+    res["sample_interval_seconds"] = sample_interval
+    res["updated_at"] = now
+    return res
+
+
+@app.get("/api/admin/usage-distribution")
+def admin_usage_distribution(
+    days: int = 7,
+    start_ts: Optional[int] = None,
+    end_ts: Optional[int] = None,
+    admin: Dict[str, Any] = Depends(require_admin),
+):
+    c = load_config()
+    tc = get_telemetry_config(c)
+    retention_days = int(tc["history_retention_days"])
+    now = int(time.time())
+    hist_earliest = now - retention_days * 86400
+
+    if start_ts is not None or end_ts is not None:
+        if start_ts is None or end_ts is None:
+            raise HTTPException(status_code=400, detail="请同时指定 start_ts 与 end_ts")
+        win_start = int(start_ts)
+        win_end = int(end_ts)
+        if win_end <= win_start:
+            raise HTTPException(status_code=400, detail="结束时间必须晚于开始时间")
+        if (win_end - win_start) > 90 * 86400:
+            win_start = win_end - 90 * 86400
+    else:
+        d_clamped = max(1, min(90, int(days)))
+        win_end = now
+        win_start = now - d_clamped * 86400
+
+    with db_session() as conn:
+        rows = conn.execute(
+            """
+            SELECT r.*,
+                   COALESCE(u.display_name, '') AS display_name,
+                   COALESCE(u.role, 'user') AS user_role
+            FROM reservations r
+            LEFT JOIN users_meta u ON u.username = r.username
+            WHERE r.status IN ('active', 'completed', 'cancelled_idle', 'cancelled')
+              AND r.start_ts < ?
+              AND r.end_ts > ?
+            ORDER BY COALESCE(r.actual_start_ts, r.start_ts) DESC, r.id DESC
+            """,
+            (win_end, win_start),
+        ).fetchall()
+
+    actual_intervals: List[Tuple[int, int]] = []
+    total_planned_sec_occupied = 0
+    total_released_early_sec = 0
+    early_ended_count = 0
+    idle_reclaim_count = 0
+    cancelled_unused_count = 0
+    occupied_count = 0
+
+    user_agg: Dict[str, Dict[str, Any]] = {}
+    records: List[Dict[str, Any]] = []
+    occ_segments_for_days: List[Dict[str, Any]] = []
+    rel_segments_for_days: List[Dict[str, Any]] = []
+
+    for raw_r in rows:
+        r = enrich_reservation_display_bounds(dict(raw_r))
+        status = r["status"]
+        plan_s = int(r["start_ts"])
+        plan_e = int(r["end_ts"])
+        act_s_raw = r.get("actual_start_ts")
+        act_e_raw = r.get("actual_end_ts")
+        has_ended_actual = (
+            status in ("completed", "cancelled_idle", "cancelled")
+            and act_s_raw is not None
+            and act_e_raw is not None
+            and int(act_e_raw) > int(act_s_raw)
+        )
+        is_active = status == "active"
+        is_occupied = has_ended_actual or is_active
+        outcome = _classify_reservation_outcome(r, bool(r["is_early_ended"]))
+
+        if has_ended_actual:
+            eff_s = int(act_s_raw)
+            eff_e = int(act_e_raw)
+        elif is_active:
+            eff_s = int(act_s_raw) if act_s_raw is not None else plan_s
+            eff_e = min(plan_e, max(eff_s, now))
+        else:
+            eff_s = None
+            eff_e = None
+
+        clipped_plan = max(0, min(plan_e, win_end) - max(plan_s, win_start))
+        clipped_actual = 0
+        clipped_released = 0
+        if eff_s is not None and eff_e is not None and eff_e > eff_s:
+            cs = max(eff_s, win_start)
+            ce = min(eff_e, win_end)
+            if ce > cs:
+                clipped_actual = ce - cs
+                actual_intervals.append((cs, ce))
+                occ_segments_for_days.append({
+                    "id": int(r["id"]),
+                    "username": r["username"],
+                    "display_name": r.get("display_name") or r["username"],
+                    "start_ts": cs,
+                    "end_ts": ce,
+                    "outcome": outcome,
+                })
+            if has_ended_actual and eff_e < plan_e - 60:
+                rs = max(eff_e, win_start)
+                re_ = min(plan_e, win_end)
+                if re_ > rs:
+                    clipped_released = re_ - rs
+                    rel_segments_for_days.append({
+                        "id": int(r["id"]),
+                        "username": r["username"],
+                        "display_name": r.get("display_name") or r["username"],
+                        "start_ts": rs,
+                        "end_ts": re_,
+                        "outcome": outcome,
+                    })
+
+        if is_occupied:
+            occupied_count += 1
+            if is_active:
+                total_planned_sec_occupied += clipped_actual
+            else:
+                total_planned_sec_occupied += clipped_plan
+            total_released_early_sec += clipped_released
+            if outcome in ("early_end", "force_cancel", "disabled_stop"):
+                early_ended_count += 1
+            elif outcome == "idle_reclaim":
+                idle_reclaim_count += 1
+        elif outcome == "cancelled_unused":
+            cancelled_unused_count += 1
+
+        uname = r["username"]
+        ua = user_agg.setdefault(
+            uname,
+            {
+                "username": uname,
+                "display_name": r.get("display_name") or uname,
+                "role": r.get("user_role") or "user",
+                "actual_sec": 0,
+                "planned_sec": 0,
+                "released_early_sec": 0,
+                "booking_count": 0,
+                "early_ended_count": 0,
+                "idle_reclaim_count": 0,
+                "cancelled_unused_count": 0,
+            },
+        )
+        if is_occupied:
+            ua["booking_count"] += 1
+            ua["actual_sec"] += clipped_actual
+            ua["planned_sec"] += clipped_actual if is_active else clipped_plan
+            ua["released_early_sec"] += clipped_released
+            if outcome in ("early_end", "force_cancel", "disabled_stop"):
+                ua["early_ended_count"] += 1
+            elif outcome == "idle_reclaim":
+                ua["idle_reclaim_count"] += 1
+        elif outcome == "cancelled_unused":
+            ua["cancelled_unused_count"] += 1
+
+        plan_hours = round(max(0, plan_e - plan_s) / 3600.0, 2)
+        if has_ended_actual:
+            rec_actual_h: Optional[float] = round(max(0, int(act_e_raw) - int(act_s_raw)) / 3600.0, 2)
+            rec_released_h = round(max(0, plan_e - int(act_e_raw)) / 3600.0, 2) if int(act_e_raw) < plan_e - 60 else 0.0
+        elif is_active and eff_s is not None and eff_e is not None:
+            rec_actual_h = round(max(0, eff_e - eff_s) / 3600.0, 2)
+            rec_released_h = 0.0
+        else:
+            rec_actual_h = None
+            rec_released_h = 0.0
+
+        can_view_metrics = (
+            is_occupied
+            and eff_s is not None
+            and eff_e is not None
+            and eff_e >= hist_earliest
+            and eff_s <= now
+        )
+        records.append({
+            "id": int(r["id"]),
+            "username": uname,
+            "display_name": r.get("display_name") or uname,
+            "status": status,
+            "outcome": outcome,
+            "end_reason": r.get("end_reason") or "",
+            "start_ts": plan_s,
+            "end_ts": plan_e,
+            "actual_start_ts": int(act_s_raw) if act_s_raw is not None else None,
+            "actual_end_ts": int(act_e_raw) if act_e_raw is not None else None,
+            "display_start_ts": r["display_start_ts"],
+            "display_end_ts": r["display_end_ts"],
+            "planned_hours": plan_hours,
+            "actual_hours": rec_actual_h,
+            "released_early_hours": rec_released_h,
+            "idle_minutes": round(int(r.get("idle_seconds") or 0) / 60.0, 1),
+            "purpose": r.get("purpose") or "",
+            "can_view_metrics": can_view_metrics,
+        })
+
+    merged_actual = _merge_intervals(actual_intervals)
+    total_actual_sec = sum(e - s for s, e in merged_actual)
+    window_span_sec = max(1, win_end - win_start)
+    utilization_pct = round(min(100.0, (total_actual_sec / window_span_sec) * 100.0), 1)
+    fulfillment_pct = (
+        round(min(100.0, (total_actual_sec / total_planned_sec_occupied) * 100.0), 1)
+        if total_planned_sec_occupied > 0
+        else None
+    )
+
+    by_user = []
+    for ua in user_agg.values():
+        if ua["booking_count"] == 0 and ua["cancelled_unused_count"] == 0:
+            continue
+        act_h = round(ua["actual_sec"] / 3600.0, 2)
+        plan_h = round(ua["planned_sec"] / 3600.0, 2)
+        share_pct = round((ua["actual_sec"] / total_actual_sec) * 100.0, 1) if total_actual_sec > 0 else 0.0
+        by_user.append({
+            "username": ua["username"],
+            "display_name": ua["display_name"],
+            "role": ua["role"],
+            "actual_hours": act_h,
+            "planned_hours": plan_h,
+            "released_early_hours": round(ua["released_early_sec"] / 3600.0, 2),
+            "share_pct": share_pct,
+            "booking_count": ua["booking_count"],
+            "early_ended_count": ua["early_ended_count"],
+            "idle_reclaim_count": ua["idle_reclaim_count"],
+            "cancelled_unused_count": ua["cancelled_unused_count"],
+        })
+    by_user.sort(key=lambda x: (-x["actual_hours"], -x["booking_count"], x["username"]))
+
+    # Build local calendar day buckets
+    start_lt = time.localtime(win_start)
+    day_cursor = int(time.mktime((start_lt.tm_year, start_lt.tm_mon, start_lt.tm_mday, 0, 0, 0, 0, 0, -1)))
+    end_lt = time.localtime(win_end - 1 if win_end > win_start else win_start)
+    last_day_start = int(time.mktime((end_lt.tm_year, end_lt.tm_mon, end_lt.tm_mday, 0, 0, 0, 0, 0, -1)))
+
+    daily_buckets: List[Dict[str, Any]] = []
+    while day_cursor <= last_day_start and len(daily_buckets) < 92:
+        lt = time.localtime(day_cursor)
+        next_day = int(time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday + 1, 0, 0, 0, 0, 0, -1)))
+        d0, d1 = day_cursor, next_day
+        d_occ = []
+        d_occ_intervals = []
+        for seg in occ_segments_for_days:
+            if seg["start_ts"] < d1 and seg["end_ts"] > d0:
+                s = max(d0, seg["start_ts"])
+                e = min(d1, seg["end_ts"])
+                d_occ.append({**seg, "start_ts": s, "end_ts": e})
+                d_occ_intervals.append((s, e))
+        d_rel = []
+        for seg in rel_segments_for_days:
+            if seg["start_ts"] < d1 and seg["end_ts"] > d0:
+                d_rel.append({**seg, "start_ts": max(d0, seg["start_ts"]), "end_ts": min(d1, seg["end_ts"])})
+        d_actual_sec = sum(e - s for s, e in _merge_intervals(d_occ_intervals))
+        daily_buckets.append({
+            "date": time.strftime("%Y-%m-%d", lt),
+            "label": time.strftime("%m/%d", lt),
+            "day_start_ts": d0,
+            "day_end_ts": d1,
+            "actual_hours": round(d_actual_sec / 3600.0, 2),
+            "segments": d_occ,
+            "released_segments": d_rel,
+        })
+        day_cursor = next_day
+
+    return {
+        "start_ts": win_start,
+        "end_ts": win_end,
+        "retention_days": retention_days,
+        "summary": {
+            "total_actual_hours": round(total_actual_sec / 3600.0, 2),
+            "total_planned_hours": round(total_planned_sec_occupied / 3600.0, 2),
+            "utilization_pct": utilization_pct,
+            "fulfillment_pct": fulfillment_pct,
+            "occupied_count": occupied_count,
+            "early_ended_count": early_ended_count,
+            "idle_reclaim_count": idle_reclaim_count,
+            "released_early_hours": round(total_released_early_sec / 3600.0, 2),
+            "cancelled_unused_count": cancelled_unused_count,
+            "active_users_count": sum(1 for u in by_user if u["actual_hours"] > 0),
+        },
+        "by_user": by_user,
+        "daily_buckets": daily_buckets,
+        "records": records[:200],
+    }
