@@ -70,12 +70,24 @@ else
   echo "      系统依赖已齐全，跳过 apt 安装。"
 fi
 
-echo "[2/8] 确保 / (ext4) 用户磁盘配额 usrquota 已启用..."
+echo "[2/8] 确保用户磁盘配额 usrquota 已启用..."
+DISK_MOUNT=""
+if [ -f "${ETC_DIR}/config.yaml" ] && command -v python3 >/dev/null 2>&1; then
+  DISK_MOUNT="$(python3 -c 'import yaml; c=yaml.safe_load(open("/etc/spark-booking/config.yaml", encoding="utf-8")) or {}; print(((c.get("quotas") or {}).get("disk_mount") or "").strip())' 2>/dev/null || true)"
+fi
+if [ -z "${DISK_MOUNT}" ]; then
+  if awk '$2=="/home" && $0 !~ /^[[:space:]]*#/ {found=1} END{exit !found}' /etc/fstab; then
+    DISK_MOUNT="/home"
+  else
+    DISK_MOUNT="/"
+  fi
+fi
+echo "      目标配额挂载点: ${DISK_MOUNT}"
 if [ ! -f /etc/fstab.bak.spark-booking ]; then
   cp -a /etc/fstab /etc/fstab.bak.spark-booking
 fi
-if ! awk '$2=="/" && $0 !~ /^[[:space:]]*#/ {print $4}' /etc/fstab | grep -qw usrquota; then
-  awk '$2=="/" && $0 !~ /^[[:space:]]*#/ {$4=$4",usrquota"} {print}' /etc/fstab > /etc/fstab.spark-booking.tmp
+if ! awk -v mp="${DISK_MOUNT}" '$2==mp && $0 !~ /^[[:space:]]*#/ {print $4}' /etc/fstab | grep -qw usrquota; then
+  awk -v mp="${DISK_MOUNT}" '$2==mp && $0 !~ /^[[:space:]]*#/ {$4=$4",usrquota"} {print}' /etc/fstab > /etc/fstab.spark-booking.tmp
   if [ ! -s /etc/fstab.spark-booking.tmp ]; then
     rm -f /etc/fstab.spark-booking.tmp
     echo "错误：生成的 /etc/fstab 临时文件为空，已中止修改。" >&2
@@ -84,16 +96,16 @@ if ! awk '$2=="/" && $0 !~ /^[[:space:]]*#/ {print $4}' /etc/fstab | grep -qw us
   mv /etc/fstab.spark-booking.tmp /etc/fstab
   chmod 0644 /etc/fstab
   modprobe quota_v2 || true
-  mount -o remount,usrquota /
+  mount -o remount,usrquota "${DISK_MOUNT}"
 fi
 # Note: quotaon -p exits 1 when quota is ON, so inspect stdout instead of exit code.
-if ! (quotaon -pu / 2>&1 || true) | grep -q "is on"; then
+if ! (quotaon -pu "${DISK_MOUNT}" 2>&1 || true) | grep -q "is on"; then
   modprobe quota_v2 || true
-  mount -o remount,usrquota / || true
-  quotacheck -cum /
-  quotaon -u /
+  mount -o remount,usrquota "${DISK_MOUNT}" || true
+  quotacheck -cum "${DISK_MOUNT}"
+  quotaon -u "${DISK_MOUNT}"
 else
-  echo "      用户磁盘配额 usrquota 已处于开启状态。"
+  echo "      ${DISK_MOUNT} 用户磁盘配额 usrquota 已处于开启状态。"
 fi
 
 echo "[3/8] 更新程序目录、虚拟环境与基础配置（保留已有密钥与数据库）..."
@@ -205,7 +217,23 @@ chown slurm:slurm /var/spool/slurmctld /var/log/slurm
 chmod 0755 /var/spool/slurmctld /var/spool/slurmd /var/log/slurm
 
 if [ ! -f "${SLURM_ETC}/slurm.conf" ]; then
-  sed "s/spark-node/${HOST_SHORT}/g" "${REPO_ROOT}/config/slurm/slurm.conf" > "${SLURM_ETC}/slurm.conf"
+  HOST_CPUS="$(nproc 2>/dev/null || echo 16)"
+  HOST_MEM_MB="$(awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 102400)"
+  SLURM_CPUS="${HOST_CPUS}"
+  if [ "${SLURM_CPUS}" -gt 16 ]; then
+    SLURM_CPUS=16
+  fi
+  # Reserve headroom for OS & web control plane; never exceed physical RAM
+  SLURM_REAL_MEM=$((HOST_MEM_MB - 8192))
+  if [ "${SLURM_REAL_MEM}" -lt 1024 ]; then
+    SLURM_REAL_MEM=$((HOST_MEM_MB * 8 / 10))
+  fi
+  if [ "${SLURM_REAL_MEM}" -gt 102400 ]; then
+    SLURM_REAL_MEM=102400
+  fi
+  sed -e "s/spark-node/${HOST_SHORT}/g" \
+      -e "s/CPUs=16 RealMemory=102400/CPUs=${SLURM_CPUS} RealMemory=${SLURM_REAL_MEM}/" \
+      "${REPO_ROOT}/config/slurm/slurm.conf" > "${SLURM_ETC}/slurm.conf"
   chmod 0644 "${SLURM_ETC}/slurm.conf"
 fi
 if [ ! -f "${SLURM_ETC}/gres.conf" ]; then
@@ -277,7 +305,10 @@ fi
 
 copy_if_changed "${REPO_ROOT}/deploy/systemd/spark-booking-enforcer.service" /etc/systemd/system/spark-booking-enforcer.service 0644 root:root || true
 copy_if_changed "${REPO_ROOT}/deploy/systemd/spark-booking-web.service" /etc/systemd/system/spark-booking-web.service 0644 root:root || true
-copy_if_changed "${REPO_ROOT}/deploy/systemd/jupyterhub.service" /etc/systemd/system/jupyterhub.service 0644 root:root || true
+JH_UNIT_CHANGED=0
+if copy_if_changed "${REPO_ROOT}/deploy/systemd/jupyterhub.service" /etc/systemd/system/jupyterhub.service 0644 root:root; then
+  JH_UNIT_CHANGED=1
+fi
 mkdir -p /etc/systemd/system/slurmctld.service.d /etc/systemd/system/spark-booking-enforcer.service.d
 copy_if_changed "${REPO_ROOT}/deploy/systemd/slurmctld-10-after-slurmdbd.conf" /etc/systemd/system/slurmctld.service.d/10-after-slurmdbd.conf 0644 root:root || true
 copy_if_changed "${REPO_ROOT}/deploy/systemd/spark-booking-enforcer-10-after-slurm.conf" /etc/systemd/system/spark-booking-enforcer.service.d/10-after-slurm.conf 0644 root:root || true
@@ -320,9 +351,18 @@ fi
 
 if [ ! -x /opt/conda/bin/conda ]; then
   echo "[可选] 正在安装只读系统级 Miniforge3 至 /opt/conda..."
+  ARCH_RAW="$(uname -m)"
+  case "${ARCH_RAW}" in
+    aarch64|arm64) CONDA_ARCH="aarch64" ;;
+    x86_64|amd64)  CONDA_ARCH="x86_64" ;;
+    *)
+      echo "错误：暂不支持的系统架构 ${ARCH_RAW}，无法自动下载 Miniforge3。" >&2
+      exit 1
+      ;;
+  esac
   MINIFORGE_TMP="$(mktemp -d)"
   trap 'rm -rf "${MINIFORGE_TMP}"' EXIT
-  curl -fsSL "https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-aarch64.sh" -o "${MINIFORGE_TMP}/Miniforge3.sh"
+  curl -fsSL "https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-${CONDA_ARCH}.sh" -o "${MINIFORGE_TMP}/Miniforge3.sh"
   bash "${MINIFORGE_TMP}/Miniforge3.sh" -b -p /opt/conda
   rm -rf "${MINIFORGE_TMP}"
   trap - EXIT
@@ -358,7 +398,10 @@ fi
 mkdir -p /etc/jupyterhub /var/lib/jupyterhub
 chmod 0750 /etc/jupyterhub
 chmod 0700 /var/lib/jupyterhub
-copy_if_changed "${REPO_ROOT}/config/jupyterhub/jupyterhub_config.py" /etc/jupyterhub/jupyterhub_config.py 0640 root:root || true
+JH_CFG_CHANGED=0
+if copy_if_changed "${REPO_ROOT}/config/jupyterhub/jupyterhub_config.py" /etc/jupyterhub/jupyterhub_config.py 0640 root:root; then
+  JH_CFG_CHANGED=1
+fi
 
 systemctl enable slurmctld slurmd spark-booking-enforcer.service spark-booking-web.service jupyterhub.service >/dev/null 2>&1 || true
 if ! systemctl is-active --quiet slurmctld; then
@@ -370,13 +413,32 @@ if ! systemctl is-active --quiet slurmd; then
   systemctl start slurmd
 fi
 
-systemctl restart spark-booking-enforcer.service spark-booking-web.service jupyterhub.service
+systemctl restart spark-booking-enforcer.service spark-booking-web.service
+
+if ! systemctl is-active --quiet jupyterhub.service; then
+  systemctl start jupyterhub.service
+elif [ "${SPARK_BOOKING_FORCE_JUPYTERHUB_RESTART:-0}" = "1" ]; then
+  systemctl restart jupyterhub.service
+elif [ "${JH_UNIT_CHANGED}" -eq 1 ] || [ "${JH_CFG_CHANGED}" -eq 1 ]; then
+  RUNNING_JH_UNITS="$(systemctl list-units --type=service --state=running --plain --no-legend 'jupyter-*-singleuser.service' 2>/dev/null | awk '{print $1}' | tr '\n' ' ' || true)"
+  if [ -z "${RUNNING_JH_UNITS// /}" ]; then
+    systemctl restart jupyterhub.service
+  else
+    echo "      [无中断保护] 检测到运行中的 JupyterLab 实例（${RUNNING_JH_UNITS% }），已跳过重启 jupyterhub.service；如需强制生效，请在空闲时设置 SPARK_BOOKING_FORCE_JUPYTERHUB_RESTART=1。"
+  fi
+fi
 
 if command -v ufw >/dev/null 2>&1 && ufw status | grep -qw active; then
-  # Security note: if this host has a public IP, restrict 8080/8000 to lab LAN subnets or use SSH tunnel only.
-  ufw allow 8080/tcp || true
-  ufw allow 8000/tcp || true
-  echo "[安全提示] 已放行 TCP 8080/8000；若服务器拥有公网 IP，建议改为仅允许内网网段或仅通过 SSH 隧道访问。"
+  # Security: never expose cleartext HTTP 8080/8000 on 0.0.0.0/0 or global IPv6 by default.
+  if [ "${SPARK_BOOKING_UFW_ALLOW_LAN:-0}" = "1" ]; then
+    for cidr in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16; do
+      ufw allow proto tcp from "${cidr}" to any port 8080 || true
+      ufw allow proto tcp from "${cidr}" to any port 8000 || true
+    done
+    echo "[安全提示] 已仅针对 RFC1918 IPv4 内网网段放行 TCP 8080/8000（未开放公网 IPv4/IPv6）。"
+  else
+    echo "[安全提示] 未自动对公网/IPv6 开放明文 HTTP 8080/8000；推荐使用 SSH 隧道访问，或设置 SPARK_BOOKING_UFW_ALLOW_LAN=1 仅放行 IPv4 内网网段。"
+  fi
 fi
 
 echo "[8/8] 部署完成（mode=$([ "${IS_UPGRADE}" -eq 1 ] && echo upgrade || echo fresh)），服务状态如下："

@@ -99,30 +99,40 @@ local function get_requested_gpu_count(desc)
 end
 
 local function estimate_node_cpus(job_desc, job_rec)
-    local mc = job_desc.min_cpus
-    if is_val_set(mc) and mc > 0 then
-        return math.floor(mc)
+    local best = 0
+    local function consider(v)
+        if is_val_set(v) and v > 0 then
+            local n = math.floor(v)
+            if n > best then
+                best = n
+            end
+        end
     end
+
+    consider(job_desc.min_cpus)
     local nt = job_desc.num_tasks
     local cpt = job_desc.cpus_per_task
     if is_val_set(nt) and nt > 0 and is_val_set(cpt) and cpt > 0 then
-        return math.floor(nt * cpt)
+        consider(nt * cpt)
     end
-    if is_val_set(cpt) and cpt > 0 then
-        return math.floor(cpt)
-    end
-    if is_val_set(nt) and nt > 0 then
-        return math.floor(nt)
-    end
-    if job_rec ~= nil then
-        if is_val_set(job_rec.min_cpus) and job_rec.min_cpus > 0 then
-            return math.floor(job_rec.min_cpus)
+    consider(cpt)
+    consider(nt)
+
+    if best < 1 and job_rec ~= nil then
+        consider(job_rec.min_cpus)
+        local rnt = job_rec.num_tasks
+        local rcpt = job_rec.cpus_per_task
+        if is_val_set(rnt) and rnt > 0 and is_val_set(rcpt) and rcpt > 0 then
+            consider(rnt * rcpt)
         end
-        if is_val_set(job_rec.cpus_per_task) and job_rec.cpus_per_task > 0 then
-            return math.floor(job_rec.cpus_per_task)
-        end
+        consider(rcpt)
+        consider(rnt)
     end
-    return 1
+
+    if best < 1 then
+        return 1
+    end
+    return best
 end
 
 local function enforce_gpu_min_memory(job_desc, job_rec, is_modify)

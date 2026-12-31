@@ -35,18 +35,22 @@ quotas:
   disk_mount: "/"
 
 policy:
+  timezone: "Asia/Shanghai"       # 通知、日志与使用分布统计统一时区
   max_booking_hours_normal: 48
   max_advance_days: 14
   min_booking_minutes: 15
   gpu_idle_warn_minutes: 300      # 5 小时预警
   gpu_idle_cancel_minutes: 360    # 6 小时自动取消并硬回收
   gpu_idle_util_threshold: 5
+  gpu_idle_ignore_context_only: true  # 仅挂空闲 CUDA 上下文（算力与显存利用率均低于阈值）也计为空闲
+  share_booked_quota_with_slurm: true # Slurm 作业运行时动态扣减 user-<uid>.slice 配额防止叠加 OOM
   unbooked_login_warn_minutes: 330 # 5.5 小时预警
   unbooked_login_max_minutes: 360  # 6 小时清退登录并清理所有程序
   pre_start_remind_minutes: 10
   pre_end_remind_minutes: 15
   contiguous_gap_minutes: 5       # 同一用户连续预约间隔不超过 5 分钟时无缝续接，不回收 GPU 与任务
   admin_jupyter_idle_minutes: 360 # 管理员未预约时 JupyterLab 连续空闲 6 小时自动停止（不影响 SSH/桌面）
+  user_jupyter_idle_minutes: 60   # 普通用户未预约时 JupyterLab 连续空闲 1 小时自动停止（避免误占 6h 在线时长）
   telemetry_active_interval_seconds: 3  # 有网页端查看监控时的遥测采样周期（秒）
   telemetry_idle_interval_seconds: 10   # 无网页端访问时的后台采样周期（秒，与历史持久化对齐）
   telemetry_history_interval_seconds: 10 # 历史性能曲线持久化采样周期（秒）

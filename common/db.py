@@ -1,4 +1,5 @@
 import os
+import common._posix_compat  # noqa: F401
 import pwd
 import sqlite3
 import time
@@ -593,6 +594,44 @@ def find_recent_completed_for_continuation(
     return dict(prev)
 
 
+def find_recent_ended_for_idle_carry(
+    conn: sqlite3.Connection,
+    username: str,
+    start_ts: int,
+    max_gap_sec: int = 300,
+    exclude_id: Optional[int] = None,
+) -> Optional[Dict[str, Any]]:
+    """Return the latest actually-active reservation ending within max_gap_sec before start_ts to carry idle counters."""
+    gap_limit = max(0, int(max_gap_sec))
+    sql = """
+        SELECT * FROM reservations
+        WHERE username=?
+          AND status IN ('completed', 'cancelled')
+          AND (status='completed' OR actual_start_ts IS NOT NULL)
+          AND COALESCE(actual_end_ts, end_ts) <= ?
+          AND COALESCE(actual_end_ts, end_ts) >= ?
+    """
+    params: List[Any] = [username, int(start_ts), int(start_ts) - gap_limit]
+    if exclude_id is not None:
+        sql += " AND id != ?"
+        params.append(int(exclude_id))
+    sql += " ORDER BY COALESCE(actual_end_ts, end_ts) DESC, id DESC LIMIT 1"
+    row = conn.execute(sql, params).fetchone()
+    return dict(row) if row else None
+
+
+def update_bridged_idle_seconds(
+    conn: sqlite3.Connection,
+    prev_id: int,
+    idle_seconds: int,
+    warned_5h: int,
+) -> None:
+    conn.execute(
+        "UPDATE reservations SET idle_seconds=?, warned_5h=? WHERE id=?",
+        (int(max(0, idle_seconds)), int(1 if warned_5h else 0), int(prev_id)),
+    )
+
+
 def get_bridged_continuation(
     conn: sqlite3.Connection,
     now: int,
@@ -731,21 +770,30 @@ def checkpoint_wal() -> None:
         conn.close()
 
 
-def sync_existing_human_users(conn: sqlite3.Connection, default_quota_gb: int = 300) -> Tuple[int, int]:
-    """Ensure users_meta matches /etc/passwd for real human login accounts (excludes system accounts like slurm/munge)."""
+def sync_existing_human_users_detailed(
+    conn: sqlite3.Connection,
+    default_quota_gb: int = 300,
+) -> Tuple[int, int, List[int]]:
+    """Sync users_meta with /etc/passwd safely.
+
+    - Users whose login shell changed to nologin/false are marked disabled rather than deleted.
+    - Users genuinely removed from /etc/passwd are deleted and their old UIDs are returned for cleanup.
+    """
     now = int(time.time())
-    passwd_map = {
+    all_passwd_map = {e.pw_name: e for e in pwd.getpwall()}
+    human_passwd_map = {
         e.pw_name: e.pw_uid
-        for e in pwd.getpwall()
+        for e in all_passwd_map.values()
         if _is_human_user(e)
     }
     meta_rows = {
-        r["username"]: r["uid"]
-        for r in conn.execute("SELECT username, uid FROM users_meta").fetchall()
+        r["username"]: dict(r)
+        for r in conn.execute("SELECT username, uid, role, disabled FROM users_meta").fetchall()
     }
     added = 0
     removed = 0
-    for uname, uid in passwd_map.items():
+    stale_uids: List[int] = []
+    for uname, uid in human_passwd_map.items():
         if uname not in meta_rows:
             conn.execute(
                 """
@@ -757,12 +805,42 @@ def sync_existing_human_users(conn: sqlite3.Connection, default_quota_gb: int = 
                 (uname, uid, uname, default_quota_gb, now),
             )
             added += 1
-        elif meta_rows[uname] != uid:
+        elif int(meta_rows[uname]["uid"]) != int(uid):
+            stale_uids.append(int(meta_rows[uname]["uid"]))
             conn.execute("UPDATE users_meta SET uid=? WHERE username=?", (uid, uname))
-    for uname in list(meta_rows.keys()):
-        if uname not in passwd_map:
-            cancel_user_reservations(conn, uname, "system", "系统账号已删除", now)
-            conn.execute("DELETE FROM users_meta WHERE username=?", (uname,))
-            conn.execute("DELETE FROM unbooked_sessions WHERE username=?", (uname,))
-            removed += 1
+    for uname, mrow in list(meta_rows.items()):
+        if uname in human_passwd_map:
+            continue
+        if uname in all_passwd_map:
+            entry = all_passwd_map[uname]
+            old_uid = int(mrow["uid"])
+            if old_uid != int(entry.pw_uid):
+                stale_uids.append(old_uid)
+                conn.execute("UPDATE users_meta SET uid=? WHERE username=?", (entry.pw_uid, uname))
+            if (
+                1000 <= entry.pw_uid < 60000
+                and entry.pw_name not in EXCLUDED_SYSTEM_USERS
+                and not int(mrow.get("disabled") or 0)
+            ):
+                is_last_admin = False
+                if mrow.get("role") == "admin":
+                    other_admins = [a for a in list_admins(conn) if a["username"] != uname]
+                    is_last_admin = len(other_admins) == 0
+                if not is_last_admin:
+                    cancel_user_reservations(conn, uname, "system", "系统账号已禁止登录", now)
+                    bump_user_token_version(conn, uname)
+                    conn.execute("UPDATE users_meta SET disabled=1 WHERE username=?", (uname,))
+                    log_audit(conn, "system", "user_shell_disabled", uname, f"shell={entry.pw_shell}")
+            continue
+        stale_uids.append(int(mrow["uid"]))
+        cancel_user_reservations(conn, uname, "system", "系统账号已删除", now)
+        conn.execute("DELETE FROM users_meta WHERE username=?", (uname,))
+        conn.execute("DELETE FROM unbooked_sessions WHERE username=?", (uname,))
+        removed += 1
+    return added, removed, stale_uids
+
+
+def sync_existing_human_users(conn: sqlite3.Connection, default_quota_gb: int = 300) -> Tuple[int, int]:
+    """Ensure users_meta matches /etc/passwd for real human login accounts (excludes system accounts like slurm/munge)."""
+    added, removed, _ = sync_existing_human_users_detailed(conn, default_quota_gb=default_quota_gb)
     return added, removed

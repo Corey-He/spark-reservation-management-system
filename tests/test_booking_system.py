@@ -1,21 +1,26 @@
 import ctypes
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+import common._posix_compat  # noqa: F401
 import grp
 import http.client
 import json
 import os
 import pwd
 import socket
+import sqlite3
 import subprocess
 import tempfile
 import threading
 import time
 import unittest
-from pathlib import Path
 from unittest import mock
 
 import yaml
-
-REPO_ROOT = Path(__file__).resolve().parent.parent
 
 from common import config as cfg_mod
 from common import db as db_mod
@@ -678,7 +683,7 @@ class TestSysops(IsolatedEnvMixin, unittest.TestCase):
              mock.patch.object(sysops_mod, "set_disk_quota", return_value=(True, "ok")), \
              mock.patch.object(sysops_mod, "ensure_slurm_account_user", return_value=(True, "ok")), \
              mock.patch.object(sysops_mod, "provision_user_conda", side_effect=AssertionError("must not run conda when deferred")), \
-             mock.patch.object(sysops_mod.os, "chown") as mock_chown, \
+             mock.patch.object(sysops_mod.os, "chown", create=True) as mock_chown, \
              mock.patch.object(sysops_mod.os, "chmod") as mock_chmod:
             ok, msg, uid = sysops_mod.create_linux_user("newstu", "initpass1", provision_conda=False)
         self.assertTrue(ok, msg)
@@ -783,13 +788,22 @@ class TestSysops(IsolatedEnvMixin, unittest.TestCase):
         fake_home = self.tmp / "homes" / "alice"
         envs_dir = fake_home / ".conda" / "envs"
         default_env = envs_dir / "default"
-        sentinel = envs_dir / ".default.provisioning"
+        user_planted_sentinel = envs_dir / ".default.provisioning"
         (default_env / "partial").mkdir(parents=True)
-        sentinel.write_text("100", encoding="utf-8")
+        user_planted_sentinel.write_text("100", encoding="utf-8")
         old_t = time.time() - 600
-        os.utime(sentinel, (old_t, old_t))
+        os.utime(user_planted_sentinel, (old_t, old_t))
         self.fake_users = [_make_pw("alice", 1001, home=str(fake_home))]
 
+        # User-planted sentinel under ~/.conda/envs must NEVER trigger root recovery
+        with mock.patch.object(sysops_mod, "conda_provisioning_available", return_value=True):
+            self.assertFalse(sysops_mod.has_stale_conda_provisioning("alice", stale_seconds=300))
+
+        # Root-owned provisioning sentinel triggers recovery
+        sentinel = sysops_mod._conda_sentinel_path("alice")
+        sentinel.parent.mkdir(parents=True, exist_ok=True)
+        sentinel.write_text("100", encoding="utf-8")
+        os.utime(sentinel, (old_t, old_t))
         with mock.patch.object(sysops_mod, "conda_provisioning_available", return_value=True):
             self.assertTrue(sysops_mod.has_stale_conda_provisioning("alice", stale_seconds=300))
 
@@ -799,7 +813,9 @@ class TestSysops(IsolatedEnvMixin, unittest.TestCase):
 
         with mock.patch.object(sysops_mod.os.path, "exists", return_value=True), \
              mock.patch.object(sysops_mod.os.path, "isdir", return_value=True), \
-             mock.patch.object(sysops_mod.os, "chown"), \
+             mock.patch.object(sysops_mod.os, "chown", create=True), \
+             mock.patch.object(sysops_mod.os, "fchown", create=True), \
+             mock.patch.object(sysops_mod.os, "lchown", create=True), \
              mock.patch.object(sysops_mod, "_lchown_tree"), \
              mock.patch.object(sysops_mod.subprocess, "run", side_effect=fake_subproc_fail):
             ok_f, _ = sysops_mod.provision_user_conda("alice")
@@ -818,13 +834,16 @@ class TestSysops(IsolatedEnvMixin, unittest.TestCase):
 
         with mock.patch.object(sysops_mod.os.path, "exists", return_value=True), \
              mock.patch.object(sysops_mod.os.path, "isdir", return_value=True), \
-             mock.patch.object(sysops_mod.os, "chown"), \
+             mock.patch.object(sysops_mod.os, "chown", create=True), \
+             mock.patch.object(sysops_mod.os, "fchown", create=True), \
+             mock.patch.object(sysops_mod.os, "lchown", create=True), \
              mock.patch.object(sysops_mod, "_lchown_tree"), \
              mock.patch.object(sysops_mod.subprocess, "run", side_effect=fake_subproc_ok):
             ok_s, msg_s = sysops_mod.provision_user_conda("alice")
         self.assertTrue(ok_s, msg_s)
         self.assertTrue((default_env / ".spark_provisioned_ok").is_file())
         self.assertFalse(sentinel.exists())
+        self.assertFalse(user_planted_sentinel.exists())
 
 
 class TestDingTalkNotifier(IsolatedEnvMixin, unittest.TestCase):
@@ -2642,16 +2661,23 @@ class TestWebAPI(IsolatedEnvMixin, unittest.TestCase):
             st, _, _ = self._req("POST", "/api/admin/users/admin1/groups", {"groups": ["adm"]}, admin_cookie)
             self.assertEqual(st, 200)
 
-            # Demoting bob back to user removes sudo, keeps sparkusers
+            # Demoting bob while admin1 lacks sudo MUST be blocked (anti-lockout)
+            st, dm_block, _ = self._req("POST", "/api/admin/users/bob/role", {"role": "user"}, admin_cookie)
+            self.assertEqual(st, 400)
+            self.assertIn("sudo", dm_block["detail"])
+
+            # Re-grant sudo to admin1, then demoting bob succeeds
+            st, _, _ = self._req("POST", "/api/admin/users/admin1/groups", {"groups": ["adm", "sudo"]}, admin_cookie)
+            self.assertEqual(st, 200)
             st, dm, _ = self._req("POST", "/api/admin/users/bob/role", {"role": "user"}, admin_cookie)
             self.assertEqual(st, 200)
             self.assertIn("sparkusers", dm["groups"])
             self.assertNotIn("sudo", dm["groups"])
 
-            # Verify audit records exist
+            # Verify audit records exist (alice update, admin1 remove sudo, admin1 re-grant sudo)
             with db_mod.db_session() as conn:
                 acts = [r["action"] for r in conn.execute("SELECT action FROM audit_logs WHERE action='user_groups_update'").fetchall()]
-            self.assertEqual(len(acts), 2)
+            self.assertEqual(len(acts), 3)
 
 
 class TestGroupSysopsAndSlurmLua(IsolatedEnvMixin, unittest.TestCase):
@@ -2687,7 +2713,7 @@ class TestGroupSysopsAndSlurmLua(IsolatedEnvMixin, unittest.TestCase):
              mock.patch.object(sysops_mod, "_run", side_effect=fake_run), \
              mock.patch.object(sysops_mod, "set_disk_quota", return_value=(True, "ok")), \
              mock.patch.object(sysops_mod, "ensure_slurm_account_user", return_value=(True, "ok")), \
-             mock.patch.object(sysops_mod.os, "chown"), \
+             mock.patch.object(sysops_mod.os, "chown", create=True), \
              mock.patch.object(sysops_mod.os, "chmod"):
             ok, msg, uid = sysops_mod.create_linux_user("newgrp", "initpass1", provision_conda=False)
         self.assertTrue(ok, msg)
@@ -2709,7 +2735,7 @@ class TestGroupSysopsAndSlurmLua(IsolatedEnvMixin, unittest.TestCase):
              mock.patch.object(sysops_mod, "_run", side_effect=fake_run), \
              mock.patch.object(sysops_mod, "set_disk_quota", return_value=(True, "ok")), \
              mock.patch.object(sysops_mod, "ensure_slurm_account_user", return_value=(True, "ok")), \
-             mock.patch.object(sysops_mod.os, "chown"), \
+             mock.patch.object(sysops_mod.os, "chown", create=True), \
              mock.patch.object(sysops_mod.os, "chmod"):
             ok, msg, _ = sysops_mod.create_linux_user("newgrp2", "initpass1", provision_conda=False)
         self.assertTrue(ok, msg)
@@ -2841,6 +2867,11 @@ assert(rc12 == 0 and d12.min_mem_per_node == 30720 and string.find(msg12, "4 核
 -- 13. Unbooked user still denied
 local rc13, _ = slurm_job_submit({ tres_per_node = "gpu:1", min_mem_per_node = 1024 }, {}, 1004)
 assert(rc13 == 2001, "case 13 failed")
+
+-- 14. min_cpus=1 with num_tasks=1, cpus_per_task=16, mem_per_cpu=4G = 64G (>=30G) must stay untouched
+local d14 = { tres_per_node = "gpu:1", min_cpus = 1, num_tasks = 1, cpus_per_task = 16, min_mem_per_cpu = 4096, time_limit = 30 }
+local rc14, msg14 = run_submit(d14)
+assert(rc14 == 0 and d14.min_mem_per_node == nil and d14.min_mem_per_cpu == 4096 and msg14 == "", "case 14 failed: " .. tostring(msg14))
 """
 
         L = lib.luaL_newstate()
@@ -2857,6 +2888,537 @@ assert(rc13 == 2001, "case 13 failed")
                 self.fail(f"Lua runtime assertion failed: {err.decode('utf-8', errors='replace') if err else call_rc}")
         finally:
             lib.lua_close(L)
+
+
+class TestAuditRemediationRegressions(IsolatedEnvMixin, unittest.TestCase):
+    def setUp(self):
+        self._setup_isolated_env()
+        db_mod.init_db(cfg_mod.load_config(force_reload=True))
+
+    def tearDown(self):
+        self._teardown_isolated_env()
+
+    def test_fix1_conda_lchown_symlink_guard_and_demotion(self):
+        real_dir = self.tmp / "real_target"
+        real_dir.mkdir(parents=True)
+        fake_home = self.tmp / "homes" / "alice"
+        fake_home.mkdir(parents=True)
+        self.fake_users = [_make_pw("alice", 1001, home=str(fake_home))]
+
+        # _lchown_tree must skip a top-level symlink directory
+        with mock.patch.object(Path, "is_symlink", return_value=True), \
+             mock.patch.object(sysops_mod.os, "lchown", create=True) as mock_lchown, \
+             mock.patch.object(sysops_mod.os, "walk") as mock_walk:
+            sysops_mod._lchown_tree(real_dir, 1001, 1001)
+        mock_lchown.assert_not_called()
+        mock_walk.assert_not_called()
+
+        # When running as root (geteuid == 0), both conda create and ipykernel install MUST demote
+        default_env = fake_home / ".conda" / "envs" / "default"
+        subproc_calls = []
+
+        def fake_subproc(cmd, **kwargs):
+            subproc_calls.append((cmd, kwargs))
+            if cmd[0] == sysops_mod.CONDA_BIN:
+                py_bin = default_env / "bin" / "python"
+                py_bin.parent.mkdir(parents=True, exist_ok=True)
+                py_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+                (default_env / "conda-meta").mkdir(parents=True, exist_ok=True)
+                (default_env / "conda-meta" / "history").write_text("", encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch.object(sysops_mod.os.path, "exists", return_value=True), \
+             mock.patch.object(sysops_mod.os.path, "isdir", return_value=True), \
+             mock.patch.object(sysops_mod.os, "geteuid", create=True, return_value=0), \
+             mock.patch.object(sysops_mod.os, "fchown", create=True), \
+             mock.patch.object(sysops_mod.os, "lchown", create=True), \
+             mock.patch.object(sysops_mod, "_lchown_tree"), \
+             mock.patch.object(sysops_mod.subprocess, "run", side_effect=fake_subproc):
+            ok, msg = sysops_mod.provision_user_conda("alice")
+        self.assertTrue(ok, msg)
+        self.assertEqual(len(subproc_calls), 2)
+        for _, kw in subproc_calls:
+            self.assertEqual(kw.get("user"), 1001)
+            self.assertEqual(kw.get("group"), 1001)
+            self.assertEqual(kw.get("extra_groups"), [])
+
+    def test_fix2_exe_verification_multi_gpu_and_reclaim_order(self):
+        # Spoofed python3 process with comm='gnome-shell' must NOT be protected
+        with mock.patch.object(sysops_mod.os.path, "exists", side_effect=lambda p: p == "/proc/4242"), \
+             mock.patch.object(sysops_mod.os, "readlink", return_value="/usr/bin/python3.12"):
+            self.assertFalse(sysops_mod._is_protected_desktop_pid(4242, "gnome-shell"))
+
+        # Genuine /usr/bin/gnome-shell IS protected
+        with mock.patch.object(sysops_mod.os.path, "exists", side_effect=lambda p: p == "/proc/4243"), \
+             mock.patch.object(sysops_mod.os, "readlink", return_value="/usr/bin/gnome-shell"):
+            self.assertTrue(sysops_mod._is_protected_desktop_pid(4243, "gnome-shell"))
+
+        # Multi-GPU & nvidia-caps discovery
+        with mock.patch.object(sysops_mod.glob, "glob", side_effect=lambda pat: ["/dev/nvidia0", "/dev/nvidia1"] if "nvidia[0-9]" in pat else ["/dev/nvidia-caps/nvidia-cap1"]), \
+             mock.patch.object(sysops_mod.os.path, "exists", return_value=True):
+            devs = sysops_mod._discover_gpu_devices()
+        self.assertIn("/dev/nvidia1", devs)
+        self.assertIn("/dev/nvidia-caps/nvidia-cap1", devs)
+
+        # hard_reclaim_user terminates extra user compute procs BEFORE shrinking slice
+        order = []
+        with mock.patch.object(sysops_mod, "notify_user_ttys", return_value=0), \
+             mock.patch.object(sysops_mod, "sync_slurm_partition", return_value=(True, "ok")), \
+             mock.patch.object(sysops_mod, "cancel_slurm_user_jobs", return_value={"cancelled": [], "remaining": 0}), \
+             mock.patch.object(sysops_mod, "apply_gpu_acls", return_value=(True, "ok")), \
+             mock.patch.object(sysops_mod, "_find_user_gpu_pids", return_value=set()), \
+             mock.patch.object(sysops_mod, "get_user_pids", return_value=[(3333, "python3")]), \
+             mock.patch.object(sysops_mod, "_terminate_pids", side_effect=lambda pids, **k: (order.append("term_extra" if pids else "term_gpu"), (list(pids), []))[1]), \
+             mock.patch.object(sysops_mod, "apply_slice_limits", side_effect=lambda *a, **k: (order.append("shrink_slice"), (True, "ok"))[1]):
+            sysops_mod.hard_reclaim_user(
+                username="alice",
+                uid=1001,
+                is_admin=False,
+                unbooked_quota=self.base_cfg["quotas"]["user_unbooked"],
+                reason="test",
+            )
+        self.assertEqual(order, ["term_gpu", "term_extra", "shrink_slice"])
+
+    def test_fix3_sudo_lockout_helper_and_docker_strip(self):
+        fake_groups = [
+            _make_gr("sudo", 27, ["admin1"]),
+            _make_gr("docker", 988, ["admin1"]),
+            _make_gr("sparkusers", 1010, ["admin1"]),
+        ]
+        gr_map = {g.gr_name: g for g in fake_groups}
+        removed_cmds = []
+
+        def fake_run(cmd, **kwargs):
+            removed_cmds.append(cmd)
+            if cmd[0] == "/usr/bin/gpasswd" and cmd[1] == "-d":
+                gr_map[cmd[3]].gr_mem.remove(cmd[2])
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch("grp.getgrnam", side_effect=lambda n: gr_map[n]), \
+             mock.patch("grp.getgrgid", return_value=_make_gr("admin1", 1000, [])), \
+             mock.patch.object(sysops_mod, "_run", side_effect=fake_run):
+            ok_lock, msg_lock = sysops_mod.check_admin_demote_or_lock_safe("admin1", ["bob"])
+            self.assertFalse(ok_lock)
+            self.assertIn("sudo", msg_lock)
+
+            ok_s, _, diff = sysops_mod.sync_user_role_groups(
+                "admin1", is_admin=False, cfg=self.base_cfg, remove_admin_extras_for_user=True
+            )
+            self.assertTrue(ok_s)
+            self.assertIn("sudo", diff["removed"])
+            self.assertIn("docker", diff["removed"])
+
+    def test_fix4_5_6_7_enforcer_hardening(self):
+        daemon = EnforcerDaemon()
+        base = int(time.time())
+        with db_mod.db_session(immediate=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO reservations
+                (username, start_ts, end_ts, purpose, status, requires_over48h, approved_by, idle_seconds, created_at, updated_at)
+                VALUES ('alice', ?, ?, 'ctx', 'active', 0, 'auto', 21570, ?, ?)
+                """,
+                (base - 22000, base + 7200, base - 22000, base - 22000),
+            )
+            res_id = conn.execute("SELECT id FROM reservations WHERE username='alice'").fetchone()["id"]
+        daemon.last_active_res_id = res_id
+        daemon.last_active_user = "alice"
+        daemon.last_poll_ts = base - 30
+
+        # Fix 5A: idle CUDA context (compute_apps non-empty, util=0, mem_util=0) MUST still reclaim at 6h
+        gpu_idle_ctx = {
+            "available": True,
+            "util_percent": 0,
+            "mem_util_percent": 0,
+            "compute_apps": [{"pid": 999999, "uid": 1001, "username": "alice"}],
+        }
+        with mock.patch("enforcer.daemon.time.time", return_value=float(base)), \
+             mock.patch("enforcer.daemon.get_gpu_status", return_value=gpu_idle_ctx), \
+             mock.patch("enforcer.daemon.apply_gpu_acls", return_value=(True, "ok")), \
+             mock.patch("enforcer.daemon.sync_slurm_partition", return_value=(True, "ok")), \
+             mock.patch("enforcer.daemon.apply_slice_limits", return_value=(False, "timeout")), \
+             mock.patch("enforcer.daemon.get_all_disk_quotas", return_value={"admin1": {"hard_kb": 1}, "alice": {"hard_kb": 1}, "bob": {"hard_kb": 1}}), \
+             mock.patch("enforcer.daemon.get_active_loginctl_users", return_value={}), \
+             mock.patch("enforcer.daemon.get_user_pids", return_value=[]), \
+             mock.patch("enforcer.daemon.ensure_slurm_account_user", return_value=(True, "ok")), \
+             mock.patch("enforcer.daemon.hard_reclaim_user", return_value={"slice_ok": False, "gpu_termed": [], "gpu_killed": []}) as m_reclaim, \
+             mock.patch("enforcer.daemon.slurm_available", return_value=False), \
+             mock.patch("enforcer.daemon.notify_user_ttys", return_value=0), \
+             mock.patch("enforcer.daemon.write_slurm_active_env"):
+            daemon.run_once()
+        self.assertEqual(m_reclaim.call_count, 1)
+        # Fix 6: failed slice_ok=False must NOT cache last_slice_applied (retried next tick)
+        self.assertNotIn(1001, daemon.last_slice_applied)
+        with db_mod.db_session() as conn:
+            self.assertEqual(
+                conn.execute("SELECT status FROM reservations WHERE id=?", (res_id,)).fetchone()["status"],
+                "cancelled_idle",
+            )
+
+        # Fix 4 + Fix 6 (steady-state stray Slurm cancel) + Fix 7 (unbooked normal user idle Jupyter stop)
+        with db_mod.db_session(immediate=True) as conn:
+            conn.execute("DELETE FROM reservations")
+            conn.execute(
+                """
+                INSERT INTO reservations
+                (username, start_ts, end_ts, purpose, status, requires_over48h, approved_by, created_at, updated_at)
+                VALUES ('alice', ?, ?, 'sl', 'active', 0, 'auto', ?, ?)
+                """,
+                (base, base + 7200, base, base),
+            )
+        daemon.last_active_user = "alice"
+        daemon.last_slice_applied.clear()
+        daemon._admin_jh_idle["bob"] = (1000, 3580)
+        daemon.last_poll_ts = base - 30
+        slurm_jobs = [
+            {"job_id": "10", "user": "alice", "state": "RUNNING", "cpus": "8", "mem": "60G"},
+            {"job_id": "11", "user": "bob", "state": "RUNNING", "cpus": "2", "mem": "4G"},
+        ]
+        slice_calls = []
+        with mock.patch("enforcer.daemon.time.time", return_value=float(base)), \
+             mock.patch("enforcer.daemon.get_gpu_status", return_value={"available": True, "util_percent": 50, "mem_util_percent": 50, "compute_apps": []}), \
+             mock.patch("enforcer.daemon.apply_gpu_acls", return_value=(True, "ok")), \
+             mock.patch("enforcer.daemon.sync_slurm_partition", return_value=(True, "ok")), \
+             mock.patch("enforcer.daemon.apply_slice_limits", side_effect=lambda uid, q: (slice_calls.append((uid, q)), (True, "ok"))[1]), \
+             mock.patch("enforcer.daemon.get_all_disk_quotas", return_value={"admin1": {"hard_kb": 1}, "alice": {"hard_kb": 1}, "bob": {"hard_kb": 1}}), \
+             mock.patch("enforcer.daemon.get_active_loginctl_users", return_value={}), \
+             mock.patch("enforcer.daemon.get_user_pids", return_value=[]), \
+             mock.patch("enforcer.daemon.ensure_slurm_account_user", return_value=(True, "ok")), \
+             mock.patch("enforcer.daemon.slurm_available", return_value=True), \
+             mock.patch("enforcer.daemon.get_slurm_queue", return_value=slurm_jobs), \
+             mock.patch("enforcer.daemon.cancel_slurm_user_jobs", return_value={"cancelled": ["11:RUNNING"], "remaining": 0}) as m_sc, \
+             mock.patch("enforcer.daemon.get_running_jupyter_units_cpu", return_value={"bob": ("jupyter-bob-singleuser.service", 1000)}), \
+             mock.patch("enforcer.daemon.stop_user_jupyter_units", return_value=True) as m_stop_jh, \
+             mock.patch("enforcer.daemon.notify_user_ttys", return_value=0), \
+             mock.patch("enforcer.daemon.write_slurm_active_env"):
+            daemon.run_once()
+        m_sc.assert_called_once_with("bob", wait_seconds=5.0)
+        m_stop_jh.assert_called_once_with("bob", 1002)
+        alice_slice = next(q for uid, q in slice_calls if uid == 1001)
+        self.assertEqual(alice_slice["cpu_quota"], "800%")
+        self.assertEqual(alice_slice["memory_max"], "40960M")
+        with db_mod.db_session() as conn:
+            self.assertIsNotNone(
+                conn.execute("SELECT id FROM audit_logs WHERE action='user_jupyter_idle_stopped' AND target='bob'").fetchone()
+            )
+
+        # get_all_user_slice_usage surfaces Slurm channel
+        with mock.patch.object(sysops_mod, "_run", return_value=subprocess.CompletedProcess([], 0, "", "")), \
+             mock.patch.object(sysops_mod, "_get_running_jupyter_users", return_value=set()), \
+             mock.patch.object(sysops_mod, "_read_slurm_cgroup_usage_by_job", return_value={}):
+            usage = sysops_mod.get_all_user_slice_usage(
+                [{"username": "alice", "uid": 1001}],
+                sessions_by_user={},
+                slurm_jobs=[{"job_id": "10", "user": "alice", "state": "RUNNING", "cpus": "8", "mem": "60G"}],
+            )
+        self.assertIn("Slurm", usage["alice"]["channels"])
+        self.assertTrue(usage["alice"]["has_session"])
+
+    def test_fix9_metrics_db_auto_vacuum_incremental_and_upgrade(self):
+        # Fresh DB must have auto_vacuum=2 (INCREMENTAL)
+        ms_mod.init_metrics_db()
+        conn = ms_mod.get_metrics_conn()
+        try:
+            self.assertEqual(conn.execute("PRAGMA auto_vacuum;").fetchone()[0], 2)
+        finally:
+            conn.close()
+
+        # Simulate legacy DB with auto_vacuum=0; init_metrics_db must upgrade to 2
+        legacy_path = self.tmp / "legacy_metrics.db"
+        c_leg = sqlite3.connect(str(legacy_path), isolation_level=None)
+        try:
+            c_leg.execute("PRAGMA journal_mode=WAL;")
+            c_leg.execute("CREATE TABLE t (id INTEGER PRIMARY KEY);")
+            self.assertEqual(c_leg.execute("PRAGMA auto_vacuum;").fetchone()[0], 0)
+        finally:
+            c_leg.close()
+        with mock.patch.dict(os.environ, {"SPARK_BOOKING_METRICS_DB": str(legacy_path)}):
+            ms_mod.init_metrics_db()
+            c_chk = ms_mod.get_metrics_conn()
+            try:
+                self.assertEqual(c_chk.execute("PRAGMA auto_vacuum;").fetchone()[0], 2)
+            finally:
+                c_chk.close()
+
+    def test_fix10_11_12_13_14_regressions(self):
+        # Fix 10: sp_max expiry detection
+        old_day = (int(time.time()) // 86400) - 100
+        with mock.patch.object(sysops_mod, "_read_shadow_entry", return_value=("$6$hash", str(old_day), "0", "90")):
+            self.assertTrue(sysops_mod.is_password_expired("alice"))
+        with mock.patch.object(sysops_mod, "_read_shadow_entry", return_value=("$6$hash", str(old_day), "0", "120")):
+            self.assertFalse(sysops_mod.is_password_expired("alice"))
+
+        # Fix 14: sync_existing_human_users disables rather than deletes user switched to nologin
+        self.fake_users = [
+            _make_pw("alice", 1001, shell="/usr/sbin/nologin") if u.pw_name == "alice" else u
+            for u in self.fake_users
+        ]
+        with db_mod.db_session(immediate=True) as conn:
+            added, removed = db_mod.sync_existing_human_users(conn)
+            self.assertEqual((added, removed), (0, 0))
+            mrow = db_mod.get_user_meta(conn, "alice")
+        self.assertIsNotNone(mrow)
+        self.assertEqual(mrow["disabled"], 1)
+
+        # Fix 14: get_host_sensors ignores ina3221 / acpi_power_meter rails
+        fake_hwmon = self.tmp / "hwmon_fix14"
+        h0 = fake_hwmon / "hwmon0"
+        h0.mkdir(parents=True)
+        (h0 / "name").write_text("ina3221\n", encoding="utf-8")
+        (h0 / "power1_input").write_text("85000000\n", encoding="utf-8")
+        orig_path = sysops_mod.Path
+
+        def fake_path(p):
+            if p == "/sys/class/hwmon":
+                return fake_hwmon
+            if p == "/sys/class/thermal":
+                return self.tmp / "no_thermal_fix14"
+            return orig_path(p)
+
+        with mock.patch.object(sysops_mod, "Path", side_effect=fake_path):
+            sensors = sysops_mod.get_host_sensors()
+        self.assertIsNone(sensors["cpu_power_w"])
+
+        # Fix 8, 11, 12, 13, 14 static script checks
+        lua_txt = (REPO_ROOT / "config" / "slurm" / "job_submit.lua").read_text(encoding="utf-8")
+        self.assertIn("if n > best then", lua_txt)
+        cp_sh = (REPO_ROOT / "deploy" / "checkpoint.sh").read_text(encoding="utf-8")
+        self.assertIn("metrics.db", cp_sh)
+        self.assertIn("manual.tar.gz", cp_sh)
+        self.assertNotIn('"etc/fstab"', cp_sh)
+        self.assertNotIn('"run/spark-booking"', cp_sh)
+        rb_sh = (REPO_ROOT / "deploy" / "rollback.sh").read_text(encoding="utf-8")
+        self.assertIn("--exclude='etc/fstab'", rb_sh)
+        self.assertIn("rm -f /run/spark-booking/enforcer.pid /run/spark-booking/slurm_active.env /run/spark-booking/status.json", rb_sh)
+        un_sh = (REPO_ROOT / "deploy" / "uninstall.sh").read_text(encoding="utf-8")
+        self.assertIn("/etc/systemd/system.control/user-*.slice.d", un_sh)
+        self.assertIn("JobSubmitPlugins=lua", un_sh)
+        self.assertIn("setfacl -b", un_sh)
+        in_sh = (REPO_ROOT / "deploy" / "install.sh").read_text(encoding="utf-8")
+        self.assertIn("uname -m", in_sh)
+        self.assertIn("DISK_MOUNT", in_sh)
+        self.assertNotIn("ufw allow 8080/tcp", in_sh)
+        win_bat = (REPO_ROOT / "client" / "spark-booking-win.bat").read_text(encoding="utf-8")
+        self.assertIn('set "SSH_HOST=', win_bat)
+        self.assertIn('set "SSH_PORT=', win_bat)
+        self.assertIn("WAITER_PID_FILE", win_bat)
+
+        # Fix 13: remote IP brute force must NOT lock out 127.0.0.1 SSH tunnel
+        if HAS_WEB:
+            from app import main as app_main
+            lim = app_main._LoginRateLimiter()
+            for _ in range(30):
+                lim.record_failure("203.0.113.10", "admin1")
+            self.assertFalse(lim.is_allowed("203.0.113.10", "admin1"))
+            self.assertTrue(lim.is_allowed("127.0.0.1", "admin1"))
+
+    @unittest.skipUnless(HAS_WEB, "fastapi/uvicorn not installed in this Python environment")
+    def test_fix5b_fix10_fix13_web_api_behaviors(self):
+        from app import main as app_main
+        app_main._login_limiter = app_main._LoginRateLimiter()
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+        server = uvicorn.Server(uvicorn.Config(app_main.app, host="127.0.0.1", port=port, log_level="error"))
+        t = threading.Thread(target=server.run, daemon=True)
+        t.start()
+        deadline = time.time() + 5.0
+        while not server.started and time.time() < deadline:
+            time.sleep(0.05)
+
+        def req(method, path, body=None, cookie=None):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            headers = {"Content-Type": "application/json"}
+            if cookie:
+                headers["Cookie"] = cookie
+            data = json.dumps(body).encode("utf-8") if body is not None else None
+            conn.request(method, path, body=data, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8")
+            scs = resp.headers.get_all("Set-Cookie") or []
+            sc = next((x for x in scs if "Max-Age=0" not in x and '=""' not in x), None)
+            conn.close()
+            return resp.status, (json.loads(raw) if raw else {}), sc
+
+        try:
+            with mock.patch.object(app_main, "pam_authenticate_user", return_value=True), \
+                 mock.patch.object(app_main, "is_password_expired", return_value=False):
+                _, _, sc_old = req("POST", "/api/login", {"username": "alice", "password": "pw"})
+                _, _, sc_new = req("POST", "/api/login", {"username": "alice", "password": "pw"})
+            c_old = sc_old.split(";", 1)[0]
+            c_new = sc_new.split(";", 1)[0]
+
+            # Fix 10: logout with BOTH old and new cookies still bumps token_version for all verified cookies
+            with mock.patch.object(app_main, "is_password_expired", return_value=False):
+                st, _, _ = req("POST", "/api/logout", {}, cookie=f"{c_old}; {c_new}")
+                self.assertEqual(st, 200)
+                st_after, _, _ = req("GET", "/api/me", cookie=c_new)
+                self.assertEqual(st_after, 401)
+
+            # Re-login alice with expired password -> mutating /api/reservations blocked with 403
+            with mock.patch.object(app_main, "pam_authenticate_user", return_value=True), \
+                 mock.patch.object(app_main, "is_password_expired", return_value=True):
+                _, _, sc_exp = req("POST", "/api/login", {"username": "alice", "password": "pw"})
+                c_exp = sc_exp.split(";", 1)[0]
+                now = int(time.time())
+                st_blk, d_blk, _ = req("POST", "/api/reservations", {"start_ts": now, "end_ts": now + 3600}, cookie=c_exp)
+                self.assertEqual(st_blk, 403)
+                self.assertIn("修改", d_blk["detail"])
+
+            # Fix 5B: immediate rebook after early-ending active idle booking carries over idle_seconds
+            now = int(time.time())
+            with db_mod.db_session(immediate=True) as conn:
+                conn.execute(
+                    """
+                    INSERT INTO reservations
+                    (username, start_ts, end_ts, purpose, status, requires_over48h, approved_by,
+                     idle_seconds, warned_5h, actual_start_ts, actual_end_ts, end_reason, created_at, updated_at)
+                    VALUES ('alice', ?, ?, 'prev-idle', 'cancelled', 0, 'auto', 19000, 1, ?, ?, 'user_early_end', ?, ?)
+                    """,
+                    (now - 20000, now + 3600, now - 20000, now - 30, now - 20000, now - 30),
+                )
+            with mock.patch.object(app_main, "pam_authenticate_user", return_value=True), \
+                 mock.patch.object(app_main, "is_password_expired", return_value=False), \
+                 mock.patch.object(app_main, "trigger_enforcer_sync", return_value=True):
+                _, _, sc_ok = req("POST", "/api/login", {"username": "alice", "password": "pw"})
+                c_ok = sc_ok.split(";", 1)[0]
+                st_rb, d_rb, _ = req("POST", "/api/reservations", {"start_ts": now, "end_ts": now + 7200}, cookie=c_ok)
+                self.assertEqual(st_rb, 200)
+                self.assertEqual(d_rb["reservation"]["idle_seconds"], 19000)
+                self.assertEqual(d_rb["reservation"]["warned_5h"], 1)
+
+                # Fix 13: /api/overview uses disk_quotas and slurm_jobs from status.json snapshot
+                snap = {
+                    "updated_at": now,
+                    "gpu": {"available": True, "name": "Snap GPU", "util_percent": 11, "compute_apps": []},
+                    "disk_quotas": {"alice": {"used_gb": 12.3, "soft_gb": 285.0, "hard_gb": 300.0, "status": "ok"}},
+                    "slurm_jobs": [{"job_id": "99", "user": "alice", "name": "snap", "state": "RUNNING", "time_used": "0:01", "time_limit": "1:00", "cpus": "4", "mem": "30G", "gres": "gpu:1", "reason_or_node": "spark"}],
+                }
+                (self.run_dir / "status.json").write_text(json.dumps(snap), encoding="utf-8")
+                with mock.patch.object(app_main, "get_all_disk_quotas", side_effect=AssertionError("must read cached disk_quotas")), \
+                     mock.patch.object(app_main, "get_slurm_queue", side_effect=AssertionError("must read cached slurm_jobs")):
+                    st_ov, ov, _ = req("GET", "/api/overview", cookie=c_ok)
+                self.assertEqual(st_ov, 200)
+                self.assertEqual(ov["me"]["disk_usage"]["used_gb"], 12.3)
+                self.assertEqual(ov["slurm_jobs"][0]["job_id"], "99")
+        finally:
+            server.should_exit = True
+            t.join(timeout=5.0)
+
+    def test_zero_disruption_live_upgrade_safeguards(self):
+        from enforcer.daemon import _effective_booked_quota
+
+        now = int(time.time())
+        status_path = self.run_dir / "status.json"
+
+        # 1. apply_boot_or_resume_gpu_acls: missing / expired / stale -> None; fresh active -> alice
+        if status_path.exists():
+            status_path.unlink()
+        with mock.patch.object(sysops_mod, "apply_gpu_acls", return_value=(True, "ok")) as m_acl:
+            sysops_mod.apply_boot_or_resume_gpu_acls(now=now)
+        m_acl.assert_called_once_with(None)
+
+        status_path.write_text(
+            json.dumps({"active_username": "alice", "updated_at": now - 10, "active_chain_end_ts": now - 1}),
+            encoding="utf-8",
+        )
+        with mock.patch.object(sysops_mod, "apply_gpu_acls", return_value=(True, "ok")) as m_acl:
+            sysops_mod.apply_boot_or_resume_gpu_acls(now=now)
+        m_acl.assert_called_once_with(None)
+
+        status_path.write_text(
+            json.dumps({"active_username": "alice", "updated_at": now - 600, "active_chain_end_ts": now + 3600}),
+            encoding="utf-8",
+        )
+        with mock.patch.object(sysops_mod, "apply_gpu_acls", return_value=(True, "ok")) as m_acl:
+            sysops_mod.apply_boot_or_resume_gpu_acls(now=now)
+        m_acl.assert_called_once_with(None)
+
+        status_path.write_text(
+            json.dumps({"active_username": "alice", "updated_at": now - 15, "active_chain_end_ts": now + 3600}),
+            encoding="utf-8",
+        )
+        with mock.patch.object(sysops_mod, "apply_gpu_acls", return_value=(True, "ok")) as m_acl:
+            sysops_mod.apply_boot_or_resume_gpu_acls(now=now)
+        m_acl.assert_called_once_with("alice")
+
+        # 2. _effective_booked_quota resident memory floor prevents cgroup OOM
+        _, eff_q = _effective_booked_quota(
+            self.base_cfg["quotas"]["booked"],
+            {"cpus": 8, "mem_mb": 98304},
+            current_slice_mem_mb=9000,
+        )
+        self.assertEqual(eff_q["memory_max"], "11264M")
+        self.assertEqual(eff_q["memory_high"], "10752M")
+        self.assertEqual(eff_q["cpu_quota"], "800%")
+
+        # 3. Low-util Slurm GPU job & CPU-active CUDA process must NOT count as idle
+        daemon = EnforcerDaemon()
+        with db_mod.db_session(immediate=True) as conn:
+            conn.execute("DELETE FROM reservations")
+            conn.execute(
+                """
+                INSERT INTO reservations
+                (username, start_ts, end_ts, purpose, status, requires_over48h, approved_by, idle_seconds, created_at, updated_at)
+                VALUES ('alice', ?, ?, 'small-gru', 'active', 0, 'auto', 1200, ?, ?)
+                """,
+                (now - 3600, now + 7200, now - 3600, now - 3600),
+            )
+            res_id = conn.execute("SELECT id FROM reservations WHERE username='alice'").fetchone()["id"]
+        daemon.last_active_res_id = res_id
+        daemon.last_active_user = "alice"
+        daemon.last_poll_ts = now - 30
+
+        gpu_zero_util = {
+            "available": True,
+            "util_percent": 0,
+            "mem_util_percent": 0,
+            "compute_apps": [{"pid": 7777, "uid": 1001, "username": "alice"}],
+        }
+        gpu_slurm = [
+            {"job_id": "647", "user": "alice", "state": "RUNNING", "cpus": "2", "mem": "30G", "gres": "gres/gpu:gb10:1"},
+        ]
+
+        def _run_idle_tick(tick_ts, jobs, ticks_val):
+            with mock.patch("enforcer.daemon.time.time", return_value=float(tick_ts)), \
+                 mock.patch("enforcer.daemon.get_gpu_status", return_value=gpu_zero_util), \
+                 mock.patch("enforcer.daemon.apply_gpu_acls", return_value=(True, "ok")), \
+                 mock.patch("enforcer.daemon.sync_slurm_partition", return_value=(True, "ok")), \
+                 mock.patch("enforcer.daemon.apply_slice_limits", return_value=(True, "ok")), \
+                 mock.patch("enforcer.daemon.get_all_disk_quotas", return_value={"admin1": {"hard_kb": 1}, "alice": {"hard_kb": 1}, "bob": {"hard_kb": 1}}), \
+                 mock.patch("enforcer.daemon.get_active_loginctl_users", return_value={}), \
+                 mock.patch("enforcer.daemon.get_user_pids", return_value=[]), \
+                 mock.patch("enforcer.daemon.ensure_slurm_account_user", return_value=(True, "ok")), \
+                 mock.patch("enforcer.daemon.slurm_available", return_value=True), \
+                 mock.patch("enforcer.daemon.get_slurm_queue", return_value=jobs), \
+                 mock.patch("enforcer.daemon.get_user_slice_memory_current_mb", return_value=0), \
+                 mock.patch("enforcer.daemon.get_clk_tck", return_value=100), \
+                 mock.patch("enforcer.daemon.read_pid_cpu_ticks", return_value=ticks_val), \
+                 mock.patch("enforcer.daemon.notify_user_ttys", return_value=0), \
+                 mock.patch("enforcer.daemon.write_slurm_active_env"):
+                daemon.run_once()
+            with db_mod.db_session() as conn:
+                return conn.execute("SELECT idle_seconds FROM reservations WHERE id=?", (res_id,)).fetchone()["idle_seconds"]
+
+        # 3a. Running Slurm GPU job with 0% util resets idle_seconds to 0
+        self.assertEqual(_run_idle_tick(now, gpu_slurm, 1000), 0)
+
+        # 3b. No Slurm job, CUDA PID advancing 600 ticks in 30s (0.20 cores >= 0.10) stays at 0
+        with db_mod.db_session(immediate=True) as conn:
+            conn.execute("UPDATE reservations SET idle_seconds=900 WHERE id=?", (res_id,))
+        self.assertEqual(_run_idle_tick(now + 30, [], 1600), 0)
+
+        # 3c. No Slurm job, CUDA PID with 0 tick delta counts as idle (+30s)
+        self.assertEqual(_run_idle_tick(now + 60, [], 1600), 30)
+
+        # 4. Static checks on service unit, JupyterHub config, and install.sh
+        enf_unit = (REPO_ROOT / "deploy" / "systemd" / "spark-booking-enforcer.service").read_text(encoding="utf-8")
+        self.assertIn("apply_boot_or_resume_gpu_acls", enf_unit)
+        jh_cfg = (REPO_ROOT / "config" / "jupyterhub" / "jupyterhub_config.py").read_text(encoding="utf-8")
+        self.assertIn("c.JupyterHub.cleanup_servers = False", jh_cfg)
+        in_sh = (REPO_ROOT / "deploy" / "install.sh").read_text(encoding="utf-8")
+        self.assertIn("jupyter-*-singleuser.service", in_sh)
 
 
 if __name__ == "__main__":

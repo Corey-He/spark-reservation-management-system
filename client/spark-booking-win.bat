@@ -82,10 +82,17 @@ echo   2. 浏览器访问期间请保持本窗口开启；关闭本窗口即断�
 echo   3. 若电脑开了科学上网/代理软件，请将 127.0.0.1 / localhost 加入绕过列表。
 echo.
 
-if not defined SPARK_NO_BROWSER <nul powershell -NoProfile -Command "Start-Process powershell.exe -WindowStyle Hidden -ArgumentList '-NoProfile','-Command','[System.Net.WebRequest]::DefaultWebProxy=[System.Net.GlobalProxySelection]::GetEmptyWebProxy();for($i=0;$i -lt 90;$i++){try{$r=Invoke-RestMethod -Uri http://127.0.0.1:!WEB_PORT!/api/health -TimeoutSec 1 -ErrorAction Stop;if($r.ok){Start-Process http://127.0.0.1:!WEB_PORT!;break}}catch{};Start-Sleep -Seconds 1}'" >nul 2>&1
+set "WAITER_PID_FILE=%TEMP%\spark-booking-waiter-%RANDOM%-%RANDOM%.pid"
+if not defined SPARK_NO_BROWSER <nul powershell -NoProfile -Command "$pidFile=$env:WAITER_PID_FILE; $port=$env:WEB_PORT; $parentPid=[int](Get-CimInstance Win32_Process -Filter ('ProcessId='+$PID)).ParentProcessId; $code='[System.Net.WebRequest]::DefaultWebProxy=[System.Net.GlobalProxySelection]::GetEmptyWebProxy();for($i=0;$i -lt 90;$i++){if('+$parentPid+' -gt 0 -and -not (Get-Process -Id '+$parentPid+' -ErrorAction SilentlyContinue)){break};try{$r=Invoke-RestMethod -Uri http://127.0.0.1:'+$port+'/api/health -TimeoutSec 1 -ErrorAction Stop;if($r.ok){Start-Process http://127.0.0.1:'+$port+';break}}catch{};Start-Sleep -Seconds 1}'; $p=Start-Process powershell.exe -WindowStyle Hidden -PassThru -ArgumentList '-NoProfile','-Command',$code; Set-Content -Path $pidFile -Value $p.Id -NoNewline -Encoding ASCII" >nul 2>&1
 
 ssh -p %SSH_PORT% -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=accept-new -L 127.0.0.1:!WEB_PORT!:127.0.0.1:8080 -L 127.0.0.1:!JH_PORT!:127.0.0.1:8000 !SPARK_USER!@%SSH_HOST%
 set "SSH_RC=%ERRORLEVEL%"
+if exist "!WAITER_PID_FILE!" (
+  set "WAITER_PID="
+  set /p WAITER_PID=<"!WAITER_PID_FILE!"
+  if defined WAITER_PID taskkill /PID !WAITER_PID! /T /F >nul 2>&1
+  del /q "!WAITER_PID_FILE!" >nul 2>&1
+)
 echo.
 echo 连接已结束，退出码: !SSH_RC!。
 if not defined SPARK_NO_PAUSE pause

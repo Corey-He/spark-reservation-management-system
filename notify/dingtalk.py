@@ -1,14 +1,115 @@
 import base64
+from collections import deque
 import hashlib
 import hmac
 import json
+import queue
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Deque, Dict, List, Optional, Tuple
 
 from common.db import db_session
+
+_USER_THROTTLED_EVENTS = {
+    "booking_created",
+    "booking_cancelled",
+    "over48h_pending",
+}
+
+
+class _WebhookRateLimiter:
+    """Thread-safe sliding-window guard preventing DingTalk webhook rate-limit bans."""
+
+    def __init__(self, window_sec: int = 60, max_global: int = 15, max_per_user: int = 4) -> None:
+        self.window_sec = window_sec
+        self.max_global = max_global
+        self.max_per_user = max_per_user
+        self._lock = threading.Lock()
+        self._global_hits: Deque[float] = deque()
+        self._user_hits: Dict[str, Deque[float]] = {}
+
+    def _prune(self, dq: Deque[float], now: float) -> None:
+        cutoff = now - self.window_sec
+        while dq and dq[0] <= cutoff:
+            dq.popleft()
+
+    def allow_and_record(self, event_type: str, target_user: str) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            self._prune(self._global_hits, now)
+            if len(self._global_hits) >= self.max_global:
+                return False
+            if event_type in _USER_THROTTLED_EVENTS and target_user:
+                udq = self._user_hits.setdefault(target_user, deque())
+                self._prune(udq, now)
+                if len(udq) >= self.max_per_user:
+                    return False
+                udq.append(now)
+            self._global_hits.append(now)
+            return True
+
+
+_WEBHOOK_LIMITER = _WebhookRateLimiter()
+
+_ASYNC_LOCK = threading.Lock()
+_ASYNC_QUEUE: "queue.Queue[Tuple[Dict[str, Any], str, str, str, str, Optional[List[str]]]]" = queue.Queue(maxsize=256)
+_ASYNC_STARTED = False
+
+
+def _async_worker() -> None:
+    while True:
+        cfg, event_type, title, content, target_user, at_users = _ASYNC_QUEUE.get()
+        try:
+            NotificationService(cfg).notify(
+                event_type=event_type,
+                title=title,
+                content=content,
+                target_user=target_user,
+                at_users=at_users,
+            )
+        except Exception as e:
+            print(f"[notify] async error ({event_type}): {e}", flush=True)
+        finally:
+            _ASYNC_QUEUE.task_done()
+
+
+def _ensure_async_worker() -> None:
+    global _ASYNC_STARTED
+    with _ASYNC_LOCK:
+        if _ASYNC_STARTED:
+            return
+        t = threading.Thread(target=_async_worker, name="spark-notify-async", daemon=True)
+        t.start()
+        _ASYNC_STARTED = True
+
+
+def notify_async(
+    cfg: Dict[str, Any],
+    event_type: str,
+    title: str,
+    content: str,
+    target_user: str = "",
+    at_users: Optional[List[str]] = None,
+) -> None:
+    """Dispatch DingTalk notifications asynchronously when active, else log synchronously."""
+    svc = NotificationService(cfg)
+    if not svc.status()["active"]:
+        svc.notify(
+            event_type=event_type,
+            title=title,
+            content=content,
+            target_user=target_user,
+            at_users=at_users,
+        )
+        return
+    _ensure_async_worker()
+    try:
+        _ASYNC_QUEUE.put_nowait((cfg, event_type, title, content, target_user, list(at_users) if at_users else None))
+    except queue.Full:
+        print(f"[notify] async queue full; dropping {event_type} for {target_user}", flush=True)
 
 
 class NotificationService:
@@ -54,6 +155,8 @@ class NotificationService:
         title: str,
         content: str,
         at_mobiles: Optional[List[str]] = None,
+        event_type: str = "",
+        target_user: str = "",
     ) -> Tuple[bool, str]:
         dt = self._dingtalk_cfg()
         if not (dt["global_enabled"] and dt["enabled"] and dt["webhook_url"]):
@@ -61,6 +164,8 @@ class NotificationService:
         parsed_url = urllib.parse.urlsplit(dt["webhook_url"])
         if parsed_url.scheme.lower() not in ("http", "https") or not parsed_url.netloc:
             return False, "invalid_webhook_scheme"
+        if not _WEBHOOK_LIMITER.allow_and_record(event_type, target_user):
+            return False, "rate_limited_local"
         url = self._build_signed_url(dt["webhook_url"], dt["secret"])
         md_text = f"### {title}\n\n{content}"
         if at_mobiles:
@@ -133,7 +238,13 @@ class NotificationService:
                             mobiles.append(str(row["dingtalk_mobile"]))
         mobiles = list(dict.fromkeys(mobiles))
 
-        sent, resp = self._send_dingtalk(title, content, mobiles or None)
+        sent, resp = self._send_dingtalk(
+            title,
+            content,
+            mobiles or None,
+            event_type=event_type,
+            target_user=target_user,
+        )
         with db_session(immediate=True) as conn:
             conn.execute(
                 """

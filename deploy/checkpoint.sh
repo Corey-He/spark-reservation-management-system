@@ -130,7 +130,35 @@ PYEOF
       fi
     fi
 
-    # 4. System configs (only existing paths)
+    # 3b. Online SQLite backup of metrics.db (if present)
+    if [ -f /var/lib/spark-booking/metrics.db ]; then
+      if command -v python3 >/dev/null 2>&1; then
+        python3 - "${CP_DIR}/metrics.db" <<'PYEOF'
+import sqlite3, sys
+src = sqlite3.connect("/var/lib/spark-booking/metrics.db", timeout=15.0)
+dst = sqlite3.connect(sys.argv[1])
+try:
+    src.execute("PRAGMA busy_timeout=15000;")
+    with dst:
+        src.backup(dst)
+finally:
+    dst.close()
+    src.close()
+PYEOF
+        chmod 0600 "${CP_DIR}/metrics.db"
+      elif command -v sqlite3 >/dev/null 2>&1; then
+        sqlite3 /var/lib/spark-booking/metrics.db ".timeout 15000" ".backup '${CP_DIR}/metrics.db'"
+        chmod 0600 "${CP_DIR}/metrics.db"
+      fi
+    fi
+
+    # 3c. Backup uploaded manual document directory
+    if [ -d /var/lib/spark-booking/manual ]; then
+      tar -czf "${CP_DIR}/manual.tar.gz" -C /var/lib/spark-booking manual
+      chmod 0600 "${CP_DIR}/manual.tar.gz"
+    fi
+
+    # 4. System configs (never overwrite live /etc/fstab, /home/*/.bashrc, or /run/spark-booking on rollback)
     SYS_CANDIDATES=(
       "etc/slurm"
       "etc/jupyterhub"
@@ -148,16 +176,9 @@ PYEOF
       "etc/systemd/system/slurmctld.service.d"
       "etc/systemd/system/spark-booking-enforcer.service.d"
       "etc/systemd/system.control"
-      "etc/fstab"
       "opt/conda/.condarc"
-      "run/spark-booking"
       "usr/local/bin/spark-booking-cli"
     )
-    for home_dir in /home/*; do
-      if [ -f "${home_dir}/.bashrc" ]; then
-        SYS_CANDIDATES+=("${home_dir#/}/.bashrc")
-      fi
-    done
 
     SYS_EXISTING=()
     for rel in "${SYS_CANDIDATES[@]}"; do
@@ -166,11 +187,13 @@ PYEOF
       fi
     done
     if [ "${#SYS_EXISTING[@]}" -gt 0 ]; then
-      tar --exclude='run/spark-booking/enforcer.pid' -czf "${CP_DIR}/system-configs.tar.gz" -C / "${SYS_EXISTING[@]}"
+      tar -czf "${CP_DIR}/system-configs.tar.gz" -C / "${SYS_EXISTING[@]}"
     fi
 
-    # 5. Live state snapshots
+    # 5. Live state snapshots (read-only diagnostics; never blindly extracted onto /)
     SNAP="${CP_DIR}/state-snapshots"
+    [ -f /etc/fstab ] && cp -a /etc/fstab "${SNAP}/fstab.txt" || true
+    [ -f /run/spark-booking/status.json ] && cp -a /run/spark-booking/status.json "${SNAP}/status.json" || true
     if command -v getfacl >/dev/null 2>&1; then
       getfacl -p /dev/nvidia* > "${SNAP}/nvidia-acl.txt" 2>&1 || true
     fi

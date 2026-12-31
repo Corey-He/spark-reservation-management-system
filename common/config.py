@@ -1,11 +1,17 @@
 import copy
+import datetime
 import os
 import re
 import secrets
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:  # pragma: no cover
+    ZoneInfo = None  # type: ignore
 
 import yaml
 
@@ -58,6 +64,16 @@ def get_manual_dir() -> Path:
     if db_override:
         return Path(db_override).parent / "manual"
     return DB_PATH.parent / "manual"
+
+
+def get_provisioning_dir() -> Path:
+    override = os.environ.get("SPARK_BOOKING_PROVISION_DIR")
+    if override:
+        return Path(override)
+    db_override = os.environ.get("SPARK_BOOKING_DB")
+    if db_override:
+        return Path(db_override).parent / "provisioning"
+    return DB_PATH.parent / "provisioning"
 
 
 def get_run_dir() -> Path:
@@ -240,6 +256,42 @@ def get_admin_jupyter_idle_seconds(cfg: Dict[str, Any]) -> int:
     except (TypeError, ValueError):
         mins = 360
     return max(0, mins) * 60
+
+
+def get_user_jupyter_idle_seconds(cfg: Dict[str, Any]) -> int:
+    pol = (cfg or {}).get("policy", {}) or {}
+    try:
+        mins = int(pol.get("user_jupyter_idle_minutes", 60))
+    except (TypeError, ValueError):
+        mins = 60
+    return max(0, mins) * 60
+
+
+def get_timezone_name(cfg: Optional[Dict[str, Any]] = None) -> str:
+    data = cfg if cfg is not None else {}
+    pol = data.get("policy", {}) or {}
+    tz_name = str(pol.get("timezone") or "Asia/Shanghai").strip()
+    return tz_name or "Asia/Shanghai"
+
+
+def get_timezone(cfg: Optional[Dict[str, Any]] = None) -> datetime.tzinfo:
+    tz_name = get_timezone_name(cfg)
+    if ZoneInfo is not None:
+        try:
+            return ZoneInfo(tz_name)
+        except Exception:
+            pass
+    if tz_name == "Asia/Shanghai":
+        return datetime.timezone(datetime.timedelta(hours=8), name="CST")
+    if tz_name.upper() == "UTC":
+        return datetime.timezone.utc
+    local_tz = datetime.datetime.now().astimezone().tzinfo
+    return local_tz or datetime.timezone.utc
+
+
+def format_ts(ts: int, fmt: str = "%Y-%m-%d %H:%M", cfg: Optional[Dict[str, Any]] = None) -> str:
+    tz = get_timezone(cfg)
+    return datetime.datetime.fromtimestamp(int(ts), tz=tz).strftime(fmt)
 
 
 def _clean_group_list(raw: Any, defaults: List[str]) -> List[str]:

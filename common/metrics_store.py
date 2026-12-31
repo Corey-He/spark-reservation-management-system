@@ -80,14 +80,17 @@ def _get_db_size_bytes(db_path: Path) -> int:
 def get_metrics_conn() -> sqlite3.Connection:
     db_path = get_metrics_db_path()
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    existed = db_path.exists()
+    is_new = (not db_path.exists()) or (db_path.stat().st_size == 0)
     conn = sqlite3.connect(str(db_path), timeout=10.0, isolation_level=None)
-    if not existed and os.name == "posix":
+    if is_new and os.name == "posix":
         try:
             os.chmod(db_path, 0o600)
         except OSError:
             pass
     conn.row_factory = sqlite3.Row
+    if is_new:
+        # Must be set before journal_mode=WAL initializes page 1, otherwise SQLite ignores it.
+        conn.execute("PRAGMA auto_vacuum=INCREMENTAL;")
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA synchronous=NORMAL;")
     conn.execute("PRAGMA busy_timeout=5000;")
@@ -97,12 +100,12 @@ def get_metrics_conn() -> sqlite3.Connection:
 def init_metrics_db() -> None:
     conn = get_metrics_conn()
     try:
-        row = conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='metrics_samples'"
-        ).fetchone()
-        if not row:
-            conn.execute("PRAGMA auto_vacuum=INCREMENTAL;")
         conn.executescript(METRICS_SCHEMA_SQL)
+        av_row = conn.execute("PRAGMA auto_vacuum;").fetchone()
+        av_mode = int(av_row[0]) if av_row else 0
+        if av_mode != 2:
+            conn.execute("PRAGMA auto_vacuum=INCREMENTAL;")
+            conn.execute("VACUUM;")
     finally:
         conn.close()
 

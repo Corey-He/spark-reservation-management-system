@@ -7,7 +7,7 @@ Wants=network.target
 [Service]
 Type=simple
 WorkingDirectory=/opt/spark-booking
-ExecStartPre=-/opt/spark-booking/venv/bin/python -c "import sys; sys.path.insert(0, '/opt/spark-booking'); from common.sysops import apply_gpu_acls; apply_gpu_acls(None)"
+ExecStartPre=-/opt/spark-booking/venv/bin/python -c "import sys; sys.path.insert(0, '/opt/spark-booking'); from common.sysops import apply_boot_or_resume_gpu_acls; apply_boot_or_resume_gpu_acls()"
 ExecStart=/opt/spark-booking/venv/bin/python /opt/spark-booking/enforcer/daemon.py
 Restart=always
 RestartSec=3

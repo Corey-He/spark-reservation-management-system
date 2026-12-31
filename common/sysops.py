@@ -1,4 +1,6 @@
 import csv
+import glob
+import common._posix_compat  # noqa: F401
 import grp
 import io
 import json
@@ -7,6 +9,7 @@ import pwd
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -17,8 +20,10 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from common.config import (
     get_enforcer_pid_path,
     get_group_policy,
+    get_provisioning_dir,
     get_slurm_default_account,
     get_slurm_state_path,
+    get_status_json_path,
     load_config,
 )
 from common.db import EXCLUDED_SYSTEM_USERS, NON_LOGIN_SHELL_NAMES
@@ -43,7 +48,7 @@ STANDARD_MANAGEABLE_GROUPS = (
     "lpadmin",
     "netdev",
 )
-HIGH_PRIVILEGE_GROUPS = {"sudo", "docker", "adm"}
+HIGH_PRIVILEGE_GROUPS = {"sudo", "docker", "adm", "video", "render"}
 FORBIDDEN_GROUPS = {
     "root", "daemon", "bin", "sys", "sync", "games", "man", "lp", "mail",
     "news", "uucp", "proxy", "www-data", "backup", "list", "irc", "shadow",
@@ -57,8 +62,8 @@ GROUP_DESCRIPTIONS_CN = {
     "docker": "Docker 权限（等同 root 风险）",
     "adm": "系统日志读取权限",
     "users": "Linux 通用用户组",
-    "video": "视频设备访问",
-    "render": "渲染节点访问",
+    "video": "视频设备访问（高权限，可能接触渲染节点）",
+    "render": "渲染节点访问（高权限，可能绕过设备隔离）",
     "plugdev": "可移动设备访问",
     "dialout": "串口设备访问",
     "audio": "音频设备访问",
@@ -80,6 +85,16 @@ GPU_DISPLAY_DEVS = [
     "/dev/nvidia-modeset",
 ]
 
+_TRUSTED_SYS_BIN_PREFIXES = (
+    "/usr/bin/",
+    "/bin/",
+    "/usr/sbin/",
+    "/sbin/",
+    "/usr/libexec/",
+    "/usr/lib/",
+    "/lib/",
+)
+
 DESKTOP_PROTECTED_COMMS = {
     "Xorg",
     "Xorg.wrap",
@@ -88,6 +103,15 @@ DESKTOP_PROTECTED_COMMS = {
     "gdm-x-session",
     "gdm-wayland-ses",
     "gnome-session-b",
+}
+DESKTOP_PROTECTED_EXE_NAMES = {
+    "Xorg",
+    "Xorg.wrap",
+    "gnome-shell",
+    "gnome-shell-calendar-server",
+    "gdm-x-session",
+    "gdm-wayland-session",
+    "gnome-session-binary",
 }
 
 SESSION_PROTECTED_COMMS = {
@@ -109,6 +133,37 @@ SESSION_PROTECTED_COMMS = {
     "scp",
     "rsync",
 }
+SESSION_PROTECTED_EXE_NAMES = {
+    "sshd",
+    "bash",
+    "sh",
+    "dash",
+    "zsh",
+    "fish",
+    "sftp-server",
+    "systemd",
+    "dbus-daemon",
+    "ssh-agent",
+    "gpg-agent",
+    "login",
+    "su",
+    "sudo",
+    "scp",
+    "rsync",
+}
+
+CPU_POWER_HWMON_NAMES = {
+    "coretemp",
+    "k10temp",
+    "zenpower",
+    "fam15h_power",
+    "cpu_thermal",
+    "soc_thermal",
+    "grace_power",
+    "arm_scmi",
+}
+
+_PAM_LOCK = threading.Lock()
 
 
 def _run(
@@ -173,8 +228,8 @@ def _validate_managed_human_user(username: str) -> Tuple[bool, str, Optional[pwd
     return True, "ok", entry
 
 
-def _read_shadow_fields(username: str) -> Optional[Tuple[str, str]]:
-    """Read (password_hash, lstchg) from /etc/shadow for username when accessible."""
+def _read_shadow_entry(username: str) -> Optional[Tuple[str, str, str, str]]:
+    """Read (password_hash, lstchg, min_days, max_days) from /etc/shadow when accessible."""
     if not validate_username(username):
         return None
     shadow_path = Path("/etc/shadow")
@@ -187,20 +242,44 @@ def _read_shadow_fields(username: str) -> Optional[Tuple[str, str]]:
         if line.startswith(prefix):
             parts = line.split(":")
             if len(parts) >= 3:
-                return parts[1], parts[2]
+                return (
+                    parts[1],
+                    parts[2],
+                    parts[3] if len(parts) >= 4 else "",
+                    parts[4] if len(parts) >= 5 else "",
+                )
             return None
     return None
 
 
+def _read_shadow_fields(username: str) -> Optional[Tuple[str, str]]:
+    """Read (password_hash, lstchg) from /etc/shadow for username when accessible."""
+    entry = _read_shadow_entry(username)
+    if entry is None:
+        return None
+    return entry[0], entry[1]
+
+
 def is_password_expired(username: str) -> bool:
-    """Return True if account password is valid (not locked) but marked expired (sp_lstchg == 0)."""
-    fields = _read_shadow_fields(username)
-    if fields is None:
+    """Return True if account password is valid (not locked) and expired (sp_lstchg==0 or past sp_max)."""
+    entry = _read_shadow_entry(username)
+    if entry is None:
         return False
-    pw_hash, lstchg = fields
+    pw_hash, lstchg, _, max_days = entry
     if not pw_hash or pw_hash.startswith(("!", "*")):
         return False
-    return lstchg.strip() == "0"
+    lstchg_s = lstchg.strip()
+    if lstchg_s == "0":
+        return True
+    max_s = max_days.strip()
+    if lstchg_s.isdigit() and max_s.isdigit():
+        lstchg_day = int(lstchg_s)
+        max_day = int(max_s)
+        if lstchg_day > 0 and 0 < max_day < 99999:
+            today_day = int(time.time()) // 86400
+            if today_day > (lstchg_day + max_day):
+                return True
+    return False
 
 
 def pam_authenticate_detailed(username: str, password: str) -> Tuple[bool, bool, str]:
@@ -209,11 +288,14 @@ def pam_authenticate_detailed(username: str, password: str) -> Tuple[bool, bool,
         return False, False, "invalid_input"
     try:
         import pam
-        p = pam.pam()
-        try:
-            ok = bool(p.authenticate(username, password, service="login", resetcreds=False))
-        except TypeError:
-            ok = bool(p.authenticate(username, password, service="login"))
+        with _PAM_LOCK:
+            p = pam.pam()
+            try:
+                ok = bool(p.authenticate(username, password, service="login", resetcreds=False))
+            except TypeError:
+                ok = bool(p.authenticate(username, password, service="login"))
+            code = getattr(p, "code", None)
+            reason = str(getattr(p, "reason", "") or "auth_failed")
     except Exception as e:
         print(f"[auth] PAM exception for {username}: {e}", file=sys.stderr, flush=True)
         return False, False, f"pam_exception: {e}"
@@ -221,8 +303,6 @@ def pam_authenticate_detailed(username: str, password: str) -> Tuple[bool, bool,
     if ok:
         return True, is_password_expired(username), "ok"
 
-    code = getattr(p, "code", None)
-    reason = str(getattr(p, "reason", "") or "auth_failed")
     if code == PAM_NEW_AUTHTOK_REQD:
         fields = _read_shadow_fields(username)
         if fields is not None and fields[0].startswith(("!", "*")):
@@ -262,14 +342,24 @@ def conda_provisioning_available() -> bool:
     return os.path.exists(CONDA_BIN) and os.path.isdir(CONDA_USER_TEMPLATE)
 
 
+def _conda_sentinel_path(username: str) -> Path:
+    if not validate_username(username):
+        raise ValueError(f"invalid username for sentinel: {username}")
+    return get_provisioning_dir() / f"{username}.conda.provisioning"
+
+
 def _lchown_tree(root_path: Path, uid: int, gid: int) -> None:
-    if not root_path.exists():
+    if not root_path.exists() or root_path.is_symlink():
+        return
+    if not hasattr(os, "lchown"):
         return
     try:
         os.lchown(root_path, uid, gid)
     except OSError:
         pass
     for root, dirs, files in os.walk(root_path, followlinks=False):
+        if os.path.islink(root):
+            continue
         try:
             os.lchown(root, uid, gid)
         except OSError:
@@ -288,33 +378,184 @@ def _lchown_tree(root_path: Path, uid: int, gid: int) -> None:
                 pass
 
 
+def _ensure_safe_user_dir(
+    home: Path,
+    rel_parts: Tuple[str, ...],
+    uid: int,
+    gid: int,
+    mode: int = 0o700,
+) -> Tuple[bool, str, Optional[Path]]:
+    try:
+        home_st = os.lstat(home)
+    except OSError as e:
+        return False, f"home inaccessible: {e}", None
+    if stat.S_ISLNK(home_st.st_mode) or not stat.S_ISDIR(home_st.st_mode):
+        return False, "refusing to operate on symlinked or non-directory home", None
+
+    cur = home
+    for part in rel_parts:
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            try:
+                cur.mkdir(mode=mode)
+            except OSError as e:
+                return False, f"mkdir {cur.name} failed: {e}", None
+            if hasattr(os, "lchown"):
+                try:
+                    os.lchown(cur, uid, gid)
+                except OSError:
+                    pass
+            try:
+                os.chmod(cur, mode)
+            except OSError:
+                pass
+            continue
+        except OSError as e:
+            return False, f"lstat {cur.name} failed: {e}", None
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            return False, f"refusing to traverse symlinked path: {cur}", None
+        if hasattr(os, "lchown"):
+            try:
+                os.lchown(cur, uid, gid)
+            except OSError:
+                pass
+        try:
+            os.chmod(cur, mode)
+        except OSError:
+            pass
+    return True, "ok", cur
+
+
+def _read_user_file_safe(path: Path) -> Tuple[bool, str]:
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(str(path), flags)
+    except FileNotFoundError:
+        return True, ""
+    except OSError as e:
+        return False, f"refusing to read unsafe file {path.name}: {e}"
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            return False, f"refusing to read non-regular or hard-linked file {path.name}"
+        chunks: List[bytes] = []
+        while True:
+            b = os.read(fd, 65536)
+            if not b:
+                break
+            chunks.append(b)
+        return True, b"".join(chunks).decode("utf-8", errors="ignore")
+    except OSError as e:
+        return False, str(e)
+    finally:
+        os.close(fd)
+
+
+def _write_user_file_safe(
+    path: Path,
+    content: str,
+    uid: int,
+    gid: int,
+    mode: int = 0o600,
+    append: bool = False,
+) -> Tuple[bool, str]:
+    try:
+        if path.is_symlink():
+            return False, f"refusing to write symlinked {path.name}"
+    except OSError:
+        return False, f"refusing to write unsafe {path.name}"
+    flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if append else os.O_TRUNC)
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(str(path), flags, mode)
+    except OSError as e:
+        return False, f"refusing to write unsafe file {path.name}: {e}"
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            return False, f"refusing to write non-regular or hard-linked file {path.name}"
+        data = content.encode("utf-8")
+        view = memoryview(data)
+        written = 0
+        while written < len(data):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                return False, f"short write to {path.name}"
+            written += n
+        if hasattr(os, "fchown"):
+            os.fchown(fd, uid, gid)
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, mode)
+    except OSError as e:
+        return False, f"write {path.name} failed: {e}"
+    finally:
+        os.close(fd)
+    return True, "ok"
+
+
+def _subproc_demote_kwargs(uid: int, gid: int) -> Dict[str, Any]:
+    if hasattr(os, "geteuid") and os.geteuid() == 0 and uid > 0:
+        return {"user": uid, "group": gid, "extra_groups": []}
+    return {}
+
+
+def _sanitized_user_env(home: Path, username: str, envs_dir: Path, pkgs_dir: Path) -> Dict[str, str]:
+    return {
+        "PATH": "/opt/conda/condabin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "HOME": str(home),
+        "USER": username,
+        "LOGNAME": username,
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "CONDA_ENVS_PATH": f"{envs_dir}:/opt/conda/envs",
+        "CONDA_PKGS_DIRS": f"{pkgs_dir},/opt/conda/pkgs",
+        "PYTHONNOUSERSITE": "1",
+        "PIP_USER": "0",
+    }
+
+
 def _is_conda_env_complete(env_dir: Path, sentinel_path: Path) -> bool:
     if sentinel_path.exists():
         return False
-    if (env_dir / ".spark_provisioned_ok").is_file():
+    if (env_dir / ".spark_provisioned_ok").is_file() and not (env_dir / ".spark_provisioned_ok").is_symlink():
         return True
     return (env_dir / "bin" / "python").is_file() and (env_dir / "conda-meta" / "history").is_file()
 
 
 def has_stale_conda_provisioning(username: str, stale_seconds: int = 300) -> bool:
-    """Return True if a previous async Conda clone was interrupted and left its sentinel behind."""
+    """Return True if a root-owned provisioning sentinel indicates an interrupted Conda clone."""
     if not conda_provisioning_available() or not validate_username(username):
         return False
+    sentinel = _conda_sentinel_path(username)
     try:
-        entry = pwd.getpwnam(username)
-    except KeyError:
-        return False
-    sentinel = Path(entry.pw_dir) / ".conda" / "envs" / ".default.provisioning"
-    try:
-        if not sentinel.exists():
+        if not sentinel.is_file() or sentinel.is_symlink():
             return False
         return (time.time() - sentinel.stat().st_mtime) >= max(0, int(stale_seconds))
     except OSError:
         return False
 
 
+def _remove_sentinel_safe(sentinel: Path) -> None:
+    try:
+        if sentinel.exists() and not sentinel.is_symlink():
+            sentinel.unlink()
+    except OSError:
+        pass
+
+
 def provision_user_conda(username: str) -> Tuple[bool, str]:
-    """Create isolated per-user .condarc, personal default Conda env (--copy), kernel, and .bashrc hook."""
+    """Create isolated per-user .condarc, personal default Conda env (--copy), kernel, and .bashrc hook.
+
+    All file writes guard against symlinks/TOCTOU, provisioning state lives under the root-owned
+    provisioning directory, and conda/ipykernel execute strictly demoted to the target user's uid/gid.
+    """
+    if not validate_username(username):
+        return False, "invalid_username"
     if not os.path.exists(CONDA_BIN) or not os.path.isdir(CONDA_USER_TEMPLATE):
         return True, "conda_not_installed"
     try:
@@ -324,19 +565,27 @@ def provision_user_conda(username: str) -> Tuple[bool, str]:
 
     home = Path(entry.pw_dir)
     uid, gid = entry.pw_uid, entry.pw_gid
-    conda_dir = home / ".conda"
-    envs_dir = conda_dir / "envs"
-    pkgs_dir = conda_dir / "pkgs"
+    ok_c, msg_c, conda_dir = _ensure_safe_user_dir(home, (".conda",), uid, gid, 0o700)
+    if not ok_c or conda_dir is None:
+        return False, msg_c
+    ok_e, msg_e, envs_dir = _ensure_safe_user_dir(home, (".conda", "envs"), uid, gid, 0o700)
+    if not ok_e or envs_dir is None:
+        return False, msg_e
+    ok_p, msg_p, pkgs_dir = _ensure_safe_user_dir(home, (".conda", "pkgs"), uid, gid, 0o700)
+    if not ok_p or pkgs_dir is None:
+        return False, msg_p
+
     default_env = envs_dir / "default"
-    sentinel = envs_dir / ".default.provisioning"
+    legacy_sentinel = envs_dir / ".default.provisioning"
+    sentinel = _conda_sentinel_path(username)
+    sentinel.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        try:
+            os.chmod(sentinel.parent, 0o700)
+        except OSError:
+            pass
     ok_marker = default_env / ".spark_provisioned_ok"
     condarc = home / ".condarc"
-
-    envs_dir.mkdir(parents=True, exist_ok=True)
-    pkgs_dir.mkdir(parents=True, exist_ok=True)
-
-    if condarc.is_symlink():
-        return False, "refusing to write symlinked .condarc"
 
     condarc_text = (
         "channels:\n"
@@ -350,19 +599,25 @@ def provision_user_conda(username: str) -> Tuple[bool, str]:
         f"  - {pkgs_dir}\n"
         "  - /opt/conda/pkgs\n"
     )
-    condarc.write_text(condarc_text, encoding="utf-8")
-    os.chown(condarc, uid, gid)
-    os.chmod(condarc, 0o600)
+    ok_rc, msg_rc = _write_user_file_safe(condarc, condarc_text, uid, gid, 0o600, append=False)
+    if not ok_rc:
+        return False, msg_rc
 
+    if default_env.is_symlink():
+        return False, "refusing to use symlinked default conda env"
     if default_env.exists() and not _is_conda_env_complete(default_env, sentinel):
         shutil.rmtree(default_env, ignore_errors=True)
 
+    user_env = _sanitized_user_env(home, username, envs_dir, pkgs_dir)
+    demote = _subproc_demote_kwargs(uid, gid)
+
     if not default_env.exists():
         sentinel.write_text(str(int(time.time())), encoding="utf-8")
-        env_clone = os.environ.copy()
-        env_clone["HOME"] = str(home)
-        env_clone["CONDA_ENVS_PATH"] = f"{envs_dir}:/opt/conda/envs"
-        env_clone["CONDA_PKGS_DIRS"] = f"{pkgs_dir},/opt/conda/pkgs"
+        if os.name == "posix":
+            try:
+                os.chmod(sentinel, 0o600)
+            except OSError:
+                pass
         try:
             res = subprocess.run(
                 [
@@ -371,48 +626,45 @@ def provision_user_conda(username: str) -> Tuple[bool, str]:
                     "--clone", CONDA_USER_TEMPLATE,
                     "--copy", "-y",
                 ],
-                env=env_clone,
+                env=user_env,
                 text=True,
                 capture_output=True,
                 timeout=180,
                 check=False,
+                **demote,
             )
         except (subprocess.TimeoutExpired, OSError) as e:
-            shutil.rmtree(default_env, ignore_errors=True)
-            try:
-                sentinel.unlink(missing_ok=True)
-            except OSError:
-                pass
+            if default_env.exists() and not default_env.is_symlink():
+                shutil.rmtree(default_env, ignore_errors=True)
+            _remove_sentinel_safe(sentinel)
+            _remove_sentinel_safe(legacy_sentinel)
             return False, f"conda clone error: {e}"
         if res.returncode != 0 or not (default_env / "bin" / "python").is_file():
-            shutil.rmtree(default_env, ignore_errors=True)
-            try:
-                sentinel.unlink(missing_ok=True)
-            except OSError:
-                pass
+            if default_env.exists() and not default_env.is_symlink():
+                shutil.rmtree(default_env, ignore_errors=True)
+            _remove_sentinel_safe(sentinel)
+            _remove_sentinel_safe(legacy_sentinel)
             return False, res.stderr.strip() or res.stdout.strip() or "conda clone failed"
-        try:
-            ok_marker.write_text(str(int(time.time())), encoding="utf-8")
-        except OSError:
-            pass
-        try:
-            sentinel.unlink(missing_ok=True)
-        except OSError:
-            pass
-    elif sentinel.exists():
-        try:
-            sentinel.unlink(missing_ok=True)
-        except OSError:
-            pass
+        _write_user_file_safe(ok_marker, str(int(time.time())), uid, gid, 0o600, append=False)
+        _remove_sentinel_safe(sentinel)
+        _remove_sentinel_safe(legacy_sentinel)
+    else:
+        _remove_sentinel_safe(sentinel)
+        _remove_sentinel_safe(legacy_sentinel)
 
     _lchown_tree(conda_dir, uid, gid)
-    os.chmod(conda_dir, 0o700)
+    if os.name == "posix":
+        try:
+            os.chmod(conda_dir, 0o700)
+        except OSError:
+            pass
 
-    # Register personal default Jupyter kernel
+    # Register personal default Jupyter kernel strictly demoted as target user
     kernel_py = default_env / "bin" / "python"
-    if kernel_py.exists():
-        local_share = home / ".local" / "share" / "jupyter"
-        local_share.mkdir(parents=True, exist_ok=True)
+    if kernel_py.exists() and not kernel_py.is_symlink():
+        ok_lj, msg_lj, _ = _ensure_safe_user_dir(home, (".local", "share", "jupyter"), uid, gid, 0o700)
+        if not ok_lj:
+            return False, msg_lj
         try:
             k_res = subprocess.run(
                 [
@@ -421,11 +673,12 @@ def provision_user_conda(username: str) -> Tuple[bool, str]:
                     "--name", "default",
                     "--display-name", "个人默认环境 (default)",
                 ],
-                env={**os.environ, "HOME": str(home)},
+                env=user_env,
                 text=True,
                 capture_output=True,
                 timeout=60,
                 check=False,
+                **demote,
             )
             if k_res.returncode != 0:
                 return False, k_res.stderr.strip() or k_res.stdout.strip() or "ipykernel install failed"
@@ -433,12 +686,12 @@ def provision_user_conda(username: str) -> Tuple[bool, str]:
             return False, f"ipykernel install error: {e}"
         _lchown_tree(home / ".local", uid, gid)
 
-    # Append idempotent interactive-only auto-activation block to .bashrc
+    # Append idempotent interactive-only auto-activation block to .bashrc safely
     bashrc = home / ".bashrc"
-    if bashrc.is_symlink():
-        return False, "refusing to write symlinked .bashrc"
+    ok_read, content = _read_user_file_safe(bashrc)
+    if not ok_read:
+        return False, content
     marker = "# spark-booking: personal conda default"
-    content = bashrc.read_text(encoding="utf-8", errors="ignore") if bashrc.exists() else ""
     if marker not in content:
         block = (
             f"\n{marker}\n"
@@ -457,28 +710,22 @@ def provision_user_conda(username: str) -> Tuple[bool, str]:
             "        ;;\n"
             "esac\n"
         )
-        with bashrc.open("a", encoding="utf-8") as f:
-            f.write(block)
-        os.chown(bashrc, uid, gid)
-        os.chmod(bashrc, 0o600)
+        ok_wb, msg_wb = _write_user_file_safe(bashrc, block, uid, gid, 0o600, append=True)
+        if not ok_wb:
+            return False, msg_wb
 
     return True, "ok"
 
 
 def _ensure_umask_in_bashrc(home_dir: Path, uid: int, gid: int) -> None:
     bashrc = home_dir / ".bashrc"
-    if bashrc.is_symlink():
+    ok_read, content = _read_user_file_safe(bashrc)
+    if not ok_read:
         return
     marker = "# spark-booking: isolate user files"
-    content = ""
-    if bashrc.exists():
-        content = bashrc.read_text(encoding="utf-8", errors="ignore")
     if marker not in content:
         addition = f"\n{marker}\numask 077\n"
-        with bashrc.open("a", encoding="utf-8") as f:
-            f.write(addition)
-        os.chown(bashrc, uid, gid)
-        os.chmod(bashrc, 0o600)
+        _write_user_file_safe(bashrc, addition, uid, gid, 0o600, append=True)
 
 
 def create_linux_user(
@@ -920,6 +1167,27 @@ def set_user_supplementary_groups(
     return True, "ok", diff
 
 
+def check_admin_demote_or_lock_safe(
+    username: str,
+    remaining_admins: List[str],
+    cfg: Optional[Dict[str, Any]] = None,
+) -> Tuple[bool, str]:
+    """Block demoting or locking the last admin holding sudo group membership."""
+    if not remaining_admins:
+        return False, "不能移除最后一名管理员"
+    try:
+        sudo_grp = grp.getgrnam("sudo")
+    except KeyError:
+        return True, "ok"
+    members = set(sudo_grp.gr_mem or [])
+    if username not in members:
+        return True, "ok"
+    other_has_sudo = any(a in members for a in remaining_admins if a != username)
+    if not other_has_sudo:
+        return False, "不能移除或禁用最后一名具有 sudo 权限的管理员"
+    return True, "ok"
+
+
 def sync_user_role_groups(
     username: str,
     is_admin: bool,
@@ -951,7 +1219,10 @@ def sync_user_role_groups(
         if not ok_a:
             errors.append(msg_a)
         if remove_admin_extras_for_user:
-            extras_to_remove = [g for g in admin_extras if g not in user_defaults]
+            extras_to_remove = [
+                g for g in dict.fromkeys(admin_extras + ["docker"])
+                if g not in user_defaults
+            ]
             if extras_to_remove:
                 ok_r, msg_r, removed = remove_user_from_groups(username, extras_to_remove)
                 if not ok_r:
@@ -981,6 +1252,18 @@ def apply_slice_limits(uid: int, quota_cfg: Dict[str, Any]) -> Tuple[bool, str]:
     if res.returncode != 0:
         return False, res.stderr.strip() or res.stdout.strip()
     return True, "ok"
+
+
+def get_user_slice_memory_current_mb(uid: int) -> int:
+    """Read live cgroup v2 resident memory of user-<uid>.slice in MiB (ceil), or 0 if unavailable."""
+    mem_path = Path(f"/sys/fs/cgroup/user.slice/user-{int(uid)}.slice/memory.current")
+    try:
+        raw = mem_path.read_text(encoding="utf-8").strip()
+        if raw.isdigit():
+            return (int(raw) + 1048575) // (1024 * 1024)
+    except OSError:
+        pass
+    return 0
 
 
 def get_slice_status(uid: int) -> Dict[str, str]:
@@ -1179,12 +1462,72 @@ def _get_normalized_acl_entries(dev: str) -> Optional[Set[str]]:
     return lines
 
 
+def reset_slice_limits(uid: int) -> Tuple[bool, str]:
+    """Remove persistent systemd control drop-ins created for a deleted/changed UID."""
+    if int(uid) < 1000:
+        return False, "refusing to reset system uid slice"
+    unit = f"user-{int(uid)}.slice"
+    ctrl_dir = Path(f"/etc/systemd/system.control/{unit}.d")
+    errors: List[str] = []
+    if ctrl_dir.exists():
+        try:
+            shutil.rmtree(ctrl_dir)
+        except OSError as e:
+            errors.append(f"rmtree {ctrl_dir}: {e}")
+    res = _run(["/usr/bin/systemctl", "revert", unit], c_locale=True)
+    if res.returncode not in (0, 1, 127):
+        errors.append(res.stderr.strip() or res.stdout.strip())
+    if errors:
+        return False, "; ".join(errors)
+    return True, "ok"
+
+
+def _discover_gpu_devices() -> List[str]:
+    """Discover static and multi-GPU NVIDIA device nodes (including nvidia-caps)."""
+    seen: Set[str] = set()
+    out: List[str] = []
+    candidates: List[str] = list(GPU_ALL_DEVS)
+    candidates.extend(sorted(glob.glob("/dev/nvidia[0-9]*")))
+    candidates.extend(sorted(glob.glob("/dev/nvidia-caps/nvidia-cap*")))
+    for dev in candidates:
+        if dev in seen:
+            continue
+        if os.path.exists(dev):
+            seen.add(dev)
+            out.append(dev)
+    return out
+
+
+def _is_trusted_exe(pid: int, allowed_names: Set[str]) -> bool:
+    try:
+        target = os.readlink(f"/proc/{pid}/exe")
+    except OSError:
+        return False
+    if target.endswith(" (deleted)"):
+        target = target[:-10]
+    if not target.startswith(_TRUSTED_SYS_BIN_PREFIXES):
+        return False
+    return Path(target).name in allowed_names
+
+
+def _is_protected_desktop_pid(pid: int, comm: str) -> bool:
+    if os.path.exists(f"/proc/{pid}"):
+        return _is_trusted_exe(pid, DESKTOP_PROTECTED_EXE_NAMES)
+    return comm in DESKTOP_PROTECTED_COMMS
+
+
+def _is_protected_session_pid(pid: int, comm: str) -> bool:
+    if os.path.exists(f"/proc/{pid}"):
+        return _is_trusted_exe(pid, SESSION_PROTECTED_EXE_NAMES)
+    return comm in SESSION_PROTECTED_COMMS
+
+
 def apply_gpu_acls(
     active_username: Optional[str],
     gui_users: Optional[Set[str]] = None,
 ) -> Tuple[bool, str]:
     """Atomically reconcile /dev/nvidia* ownership and POSIX ACLs strictly by role."""
-    existing_devs = [d for d in GPU_ALL_DEVS if os.path.exists(d)]
+    existing_devs = _discover_gpu_devices()
     if not existing_devs:
         return True, "no nvidia devices"
 
@@ -1227,6 +1570,34 @@ def apply_gpu_acls(
     if errors:
         return False, "; ".join(errors)
     return True, "ok"
+
+
+def apply_boot_or_resume_gpu_acls(
+    now: Optional[int] = None,
+    max_stale_seconds: int = 300,
+) -> Tuple[bool, str]:
+    """Preserve unexpired active booked user's GPU ACL on daemon restart; lock to None on fresh boot."""
+    ts = int(time.time()) if now is None else int(now)
+    resume_user: Optional[str] = None
+    status_path = get_status_json_path()
+    if status_path.exists():
+        try:
+            data = json.loads(status_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                cand = str(data.get("active_username") or "").strip()
+                updated_at = int(data.get("updated_at") or 0)
+                end_ts = int(data.get("active_chain_end_ts") or data.get("active_end_ts") or 0)
+                if (
+                    cand
+                    and updated_at > 0
+                    and (ts - updated_at) <= max_stale_seconds
+                    and end_ts > ts
+                    and _validate_managed_human_user(cand)[0]
+                ):
+                    resume_user = cand
+        except Exception:
+            resume_user = None
+    return apply_gpu_acls(resume_user)
 
 
 def get_gpu_status() -> Dict[str, Any]:
@@ -1314,7 +1685,10 @@ def get_gpu_status() -> Dict[str, Any]:
 
 def get_system_stats(mount: str = "/") -> Dict[str, Any]:
     cpu_count = os.cpu_count() or 1
-    load1, load5, load15 = os.getloadavg()
+    if hasattr(os, "getloadavg"):
+        load1, load5, load15 = os.getloadavg()
+    else:
+        load1, load5, load15 = 0.0, 0.0, 0.0
     mem: Dict[str, int] = {}
     try:
         for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
@@ -1331,9 +1705,14 @@ def get_system_stats(mount: str = "/") -> Dict[str, Any]:
     swap_total_gb = round(mem.get("SwapTotal", 0) / (1024 * 1024), 1)
     swap_used_gb = round((mem.get("SwapTotal", 0) - mem.get("SwapFree", 0)) / (1024 * 1024), 1)
 
-    st = os.statvfs(mount or "/")
-    disk_total_gb = round((st.f_blocks * st.f_frsize) / (1024 ** 3), 1)
-    disk_avail_gb = round((st.f_bavail * st.f_frsize) / (1024 ** 3), 1)
+    if hasattr(os, "statvfs"):
+        st = os.statvfs(mount or "/")
+        disk_total_gb = round((st.f_blocks * st.f_frsize) / (1024 ** 3), 1)
+        disk_avail_gb = round((st.f_bavail * st.f_frsize) / (1024 ** 3), 1)
+    else:
+        du = shutil.disk_usage(mount or os.getcwd())
+        disk_total_gb = round(du.total / (1024 ** 3), 1)
+        disk_avail_gb = round(du.free / (1024 ** 3), 1)
     disk_used_gb = round(max(0.0, disk_total_gb - disk_avail_gb), 1)
 
     return {
@@ -1370,6 +1749,31 @@ def read_proc_stat_totals() -> Tuple[int, int]:
     total = sum(vals)
     idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
     return total, idle
+
+
+def get_clk_tck() -> int:
+    """Return system clock ticks per second (SC_CLK_TCK), defaulting to 100."""
+    if hasattr(os, "sysconf"):
+        try:
+            return max(1, int(os.sysconf("SC_CLK_TCK")))
+        except (ValueError, OSError):
+            return 100
+    return 100
+
+
+def read_pid_cpu_ticks(pid: int) -> Optional[int]:
+    """Return utime + stime CPU ticks for pid from /proc/<pid>/stat, or None if unavailable."""
+    try:
+        raw = Path(f"/proc/{int(pid)}/stat").read_text(encoding="utf-8", errors="ignore")
+    except (OSError, ValueError):
+        return None
+    rpar = raw.rfind(")")
+    if rpar < 0:
+        return None
+    rest = raw[rpar + 1 :].split()
+    if len(rest) > 12 and rest[11].isdigit() and rest[12].isdigit():
+        return int(rest[11]) + int(rest[12])
+    return None
 
 
 def get_system_boot_time() -> Optional[int]:
@@ -1442,7 +1846,7 @@ def get_host_sensors() -> Dict[str, Any]:
                 except (OSError, ValueError):
                     continue
 
-            if not any(tok in name for tok in ("gpu", "nvidia", "nvme")):
+            if name in CPU_POWER_HWMON_NAMES:
                 power_channels: Dict[str, float] = {}
                 for pf in sorted(hdir.glob("power*_input")):
                     chan = pf.name.rsplit("_", 1)[0]
@@ -1551,11 +1955,107 @@ def _get_running_jupyter_users() -> Set[str]:
     return users
 
 
+def parse_slurm_mem_to_mb(raw: str, cpus: int = 1) -> int:
+    """Parse Slurm squeue %m memory string (e.g. 30G, 30720M, 4000Mc, 2000Mn) to MiB."""
+    s = (raw or "").strip()
+    if not s or s.upper() in ("N/A", "UNKNOWN", "(NULL)", "0"):
+        return 0
+    m = re.match(r"^(\d+(?:\.\d+)?)\s*([KMGTP]?)([cn]?)$", s, re.IGNORECASE)
+    if not m:
+        return 0
+    val = float(m.group(1))
+    unit = m.group(2).upper()
+    per_cpu = m.group(3).lower() == "c"
+    mult = {
+        "": 1.0,
+        "K": 1.0 / 1024.0,
+        "M": 1.0,
+        "G": 1024.0,
+        "T": 1024.0 * 1024.0,
+        "P": 1024.0 * 1024.0 * 1024.0,
+    }.get(unit, 1.0)
+    mb = val * mult
+    if per_cpu:
+        mb *= max(1, int(cpus))
+    return int(round(max(0.0, mb)))
+
+
+def summarize_slurm_user_allocations(slurm_jobs: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """Summarize active RUNNING/COMPLETING Slurm job counts, CPUs, and memory MiB per user."""
+    summary: Dict[str, Dict[str, Any]] = {}
+    for job in slurm_jobs or []:
+        state = str(job.get("state") or "").upper()
+        if state not in ("RUNNING", "COMPLETING"):
+            continue
+        user = str(job.get("user") or "").strip()
+        if not user:
+            continue
+        try:
+            cpus = int(str(job.get("cpus") or "0").strip())
+        except ValueError:
+            cpus = 0
+        mem_mb = parse_slurm_mem_to_mb(str(job.get("mem") or ""), cpus=cpus)
+        rec = summary.setdefault(user, {"job_count": 0, "cpus": 0, "mem_mb": 0, "job_ids": []})
+        rec["job_count"] += 1
+        rec["cpus"] += max(0, cpus)
+        rec["mem_mb"] += max(0, mem_mb)
+        jid = str(job.get("job_id") or "").strip()
+        if jid:
+            rec["job_ids"].append(jid)
+    return summary
+
+
+def _read_slurm_cgroup_usage_by_job() -> Dict[str, Tuple[int, int, int]]:
+    """Read (mem_bytes, cpu_usage_ns, pids_current) for Slurm job_<id> cgroup v2 directories."""
+    out: Dict[str, Tuple[int, int, int]] = {}
+    root = Path("/sys/fs/cgroup/system.slice")
+    if not root.exists():
+        return out
+    try:
+        candidates = list(root.rglob("job_*"))
+    except OSError:
+        return out
+    for cdir in candidates:
+        if not cdir.is_dir():
+            continue
+        m = re.match(r"^job_(\d+)$", cdir.name)
+        if not m:
+            continue
+        jid = m.group(1)
+        mem_b = 0
+        cpu_ns = 0
+        tasks = 0
+        try:
+            raw_m = (cdir / "memory.current").read_text(encoding="utf-8").strip()
+            if raw_m.isdigit():
+                mem_b = int(raw_m)
+        except OSError:
+            pass
+        try:
+            for line in (cdir / "cpu.stat").read_text(encoding="utf-8").splitlines():
+                if line.startswith("usage_usec "):
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        cpu_ns = int(parts[1]) * 1000
+                        break
+        except OSError:
+            pass
+        try:
+            raw_p = (cdir / "pids.current").read_text(encoding="utf-8").strip()
+            if raw_p.isdigit():
+                tasks = int(raw_p)
+        except OSError:
+            pass
+        out[jid] = (mem_b, cpu_ns, tasks)
+    return out
+
+
 def get_all_user_slice_usage(
     users: List[Dict[str, Any]],
     sessions_by_user: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+    slurm_jobs: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Dict[str, Any]]:
-    """Batch-read systemd user-<uid>.slice usage plus login/JupyterHub channels."""
+    """Batch-read systemd user-<uid>.slice usage plus login/JupyterHub/Slurm channels."""
     if not users:
         return {}
     units = [f"user-{int(u['uid'])}.slice" for u in users]
@@ -1592,6 +2092,8 @@ def get_all_user_slice_usage(
     if sessions_by_user is None:
         sessions_by_user = get_active_loginctl_users()
     jh_users = _get_running_jupyter_users()
+    slurm_allocs = summarize_slurm_user_allocations(slurm_jobs or [])
+    slurm_cg = _read_slurm_cgroup_usage_by_job() if slurm_allocs else {}
     out: Dict[str, Dict[str, Any]] = {}
 
     for u in users:
@@ -1615,6 +2117,20 @@ def get_all_user_slice_usage(
             else None
         )
 
+        sl_info = slurm_allocs.get(uname)
+        sl_job_count = int(sl_info["job_count"]) if sl_info else 0
+        if sl_info:
+            cg_hit = False
+            for jid in sl_info.get("job_ids", []):
+                if jid in slurm_cg:
+                    cg_hit = True
+                    jm, jc, jt = slurm_cg[jid]
+                    mem_cur_bytes += jm
+                    cpu_usage_ns += jc
+                    tasks += jt
+            if not cg_hit:
+                tasks += sl_job_count
+
         channels: List[str] = []
         sess_list = sessions_by_user.get(uname, [])
         has_desktop = any(s.get("seat") == "seat0" for s in sess_list)
@@ -1627,6 +2143,10 @@ def get_all_user_slice_usage(
             channels.append(f"SSH ×{ssh_count}")
         if uname in jh_users:
             channels.append("JupyterHub")
+        if sl_job_count == 1:
+            channels.append("Slurm")
+        elif sl_job_count > 1:
+            channels.append(f"Slurm ×{sl_job_count}")
         if not channels and tasks > 0:
             channels.append("后台任务")
 
@@ -1639,7 +2159,7 @@ def get_all_user_slice_usage(
             "cpu_quota_raw": (sl.get("CPUQuotaPerSecUSec") or "").strip(),
             "tasks": tasks,
             "channels": channels,
-            "has_session": bool(sess_list) or (uname in jh_users),
+            "has_session": bool(sess_list) or (uname in jh_users) or (sl_job_count > 0),
         }
     return out
 
@@ -1701,7 +2221,7 @@ def _scan_proc_gpu_pids(uid: int, existing_devs: Set[str]) -> Set[int]:
             continue
         pid = int(entry.name)
         puid, comm = get_pid_uid_and_comm(pid)
-        if puid != uid or comm in DESKTOP_PROTECTED_COMMS:
+        if puid != uid or _is_protected_desktop_pid(pid, comm):
             continue
         fd_dir = entry / "fd"
         try:
@@ -1724,9 +2244,9 @@ def _find_user_gpu_pids(uid: int) -> Set[int]:
     pids: Set[int] = set()
     gpu = get_gpu_status()
     for app in gpu.get("compute_apps", []):
-        if app.get("uid") == uid and app.get("comm") not in DESKTOP_PROTECTED_COMMS:
+        if app.get("uid") == uid and not _is_protected_desktop_pid(int(app["pid"]), app.get("comm", "")):
             pids.add(int(app["pid"]))
-    existing_devs = [d for d in GPU_ALL_DEVS if os.path.exists(d)]
+    existing_devs = _discover_gpu_devices()
     if existing_devs:
         res = _run(["/usr/bin/fuser", *existing_devs], c_locale=True)
         if res.returncode == 127:
@@ -1738,11 +2258,43 @@ def _find_user_gpu_pids(uid: int) -> Set[int]:
                 if m:
                     pid = int(m.group(1))
                     puid, comm = get_pid_uid_and_comm(pid)
-                    if puid == uid and comm not in DESKTOP_PROTECTED_COMMS:
+                    if puid == uid and not _is_protected_desktop_pid(pid, comm):
                         pids.add(pid)
             if res.returncode not in (0, 1):
                 pids.update(_scan_proc_gpu_pids(uid, set(existing_devs)))
     return pids
+
+
+def reclaim_rogue_gpu_processes(
+    gpu: Dict[str, Any],
+    active_username: Optional[str],
+    skip_users: Optional[Set[str]] = None,
+) -> List[int]:
+    """Terminate unauthorized non-desktop GPU compute PIDs belonging to unbooked users."""
+    skip = set(skip_users or set())
+    termed_all: List[int] = []
+    by_uid: Dict[int, Set[int]] = {}
+    for app in gpu.get("compute_apps", []) or []:
+        uid = app.get("uid")
+        uname = app.get("username") or ""
+        pid_raw = app.get("pid")
+        if uid is None or int(uid) < 1000 or not pid_raw:
+            continue
+        if active_username and uname == active_username:
+            continue
+        if uname and uname in skip:
+            continue
+        pid = int(pid_raw)
+        live_uid, live_comm = get_pid_uid_and_comm(pid)
+        if live_uid != int(uid):
+            continue
+        if _is_protected_desktop_pid(pid, live_comm):
+            continue
+        by_uid.setdefault(int(uid), set()).add(pid)
+    for uid, pids in by_uid.items():
+        t, k = _terminate_pids(pids, wait_seconds=5.0, expected_uid=uid)
+        termed_all.extend(sorted(set(t) | set(k)))
+    return termed_all
 
 
 def _terminate_pids(
@@ -2118,23 +2670,27 @@ def hard_reclaim_user(
         if not relock_ok:
             acl_ok, acl_msg = relock_ok, relock_msg
 
-    # 2. Kill GPU compute processes owned by user (never touching desktop Xorg/gnome-shell)
+    # 2. Kill GPU compute processes owned by user (never touching verified desktop Xorg/gnome-shell)
     gpu_termed, gpu_killed = _terminate_pids(gpu_pids, wait_seconds=10.0, expected_uid=uid)
 
-    # 3. Drop user slice immediately to unbooked limits
-    slice_ok, slice_msg = apply_slice_limits(uid, unbooked_quota)
-
-    # 4. For normal users, also clean up non-interactive compute processes left running
+    # 3. For normal users, clean up non-interactive compute processes BEFORE shrinking MemoryMax
+    #    so dropping MemoryMax to 1G does not trigger synchronous kernel OOM/swap thrashing.
     extra_termed: List[int] = []
     extra_killed: List[int] = []
     if not is_admin:
+        user_pids = get_user_pids(uid)
+        if any(comm.lower().startswith("jupyter") for _, comm in user_pids):
+            stop_user_jupyter_units(username, uid)
         cand_pids: Set[int] = set()
-        for pid, comm in get_user_pids(uid):
-            if comm in DESKTOP_PROTECTED_COMMS or comm in SESSION_PROTECTED_COMMS:
+        for pid, comm in user_pids:
+            if _is_protected_desktop_pid(pid, comm) or _is_protected_session_pid(pid, comm):
                 continue
             cand_pids.add(pid)
         if cand_pids:
             extra_termed, extra_killed = _terminate_pids(cand_pids, wait_seconds=5.0, expected_uid=uid)
+
+    # 4. Drop user slice immediately to unbooked limits after compute processes have exited
+    slice_ok, slice_msg = apply_slice_limits(uid, unbooked_quota)
 
     return {
         "username": username,
@@ -2300,7 +2856,7 @@ def evict_unbooked_user(username: str, uid: int, reason: str = "非预约连续�
 def trigger_enforcer_sync() -> bool:
     pid_path = get_enforcer_pid_path()
     try:
-        if pid_path.exists():
+        if pid_path.exists() and hasattr(signal, "SIGUSR1"):
             pid = int(pid_path.read_text(encoding="utf-8").strip())
             os.kill(pid, signal.SIGUSR1)
             return True

@@ -184,6 +184,7 @@ c.JupyterHub.db_url = "sqlite:////var/lib/jupyterhub/jupyterhub.sqlite"
 c.JupyterHub.cookie_secret_file = "/var/lib/jupyterhub/jupyterhub_cookie_secret"
 c.ConfigurableHTTPProxy.pid_file = "/var/lib/jupyterhub/jupyterhub-proxy.pid"
 c.JupyterHub.shutdown_on_logout = False
+c.JupyterHub.cleanup_servers = False
 c.JupyterHub.allow_named_servers = False
 
 # Auth: local Linux PAM accounts dynamically synced with spark-booking DB
@@ -219,6 +220,7 @@ c.SystemdSpawner.args = [
     "--MappingKernelManager.cull_interval=600",
     "--MappingKernelManager.cull_busy=False",
     "--MappingKernelManager.cull_connected=True",
+    "--ServerApp.shutdown_no_activity_timeout=3600",
 ]
 c.Spawner.start_timeout = 90
 c.Spawner.http_timeout = 60

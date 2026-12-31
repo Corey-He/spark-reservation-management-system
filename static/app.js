@@ -80,6 +80,7 @@ const EVENT_TYPE_LABEL = {
   unbooked_login_warn: "未预约超时提醒",
   unbooked_evicted: "未预约超时退出",
   admin_jupyter_idle_stopped: "空闲 JupyterLab 回收",
+  user_jupyter_idle_stopped: "空闲 JupyterLab 回收",
   dingtalk_test: "接口测试",
 };
 
@@ -98,6 +99,7 @@ const AUDIT_ACTION_LABEL = {
   user_groups_update: "调整系统用户组",
   user_groups_sync: "同步默认用户组",
   user_lock_toggle: "禁用/启用账号",
+  user_shell_disabled: "登录 Shell 已禁用",
   booking_activated: "预约自动生效",
   booking_continued: "连续预约无缝续接",
   booking_expired: "预约到期结束",
@@ -107,6 +109,7 @@ const AUDIT_ACTION_LABEL = {
   hard_reclaim: "到期资源回收",
   slurm_job_extended: "自动延长 Slurm 时长",
   admin_jupyter_idle_stopped: "空闲 JupyterLab 自动回收",
+  user_jupyter_idle_stopped: "空闲 JupyterLab 自动回收",
   unbooked_6h_evict: "未预约超时退出",
   manual_upload: "上传使用文档",
   manual_update: "更新使用文档",
@@ -2680,6 +2683,9 @@ function openSelfPasswordModal(noticeText = "") {
   if (form) form.reset();
   const errEl = $("spw-error");
   if (errEl) errEl.classList.add("hidden");
+  const mustChange = Boolean(state.user && state.user.must_change_password);
+  const cancelBtn = $("spw-cancel");
+  if (cancelBtn) cancelBtn.classList.toggle("hidden", mustChange);
   const noticeEl = $("spw-notice");
   if (noticeEl) {
     noticeEl.textContent = noticeText || "修改后将同步更新预约系统、SSH 与 JupyterHub 登录密码。";
@@ -3620,7 +3626,10 @@ $("btn-doc-download").addEventListener("click", async () => {
   }
 })();
 $("btn-self-password").addEventListener("click", () => openSelfPasswordModal());
-$("spw-cancel").addEventListener("click", () => $("modal-self-password").classList.add("hidden"));
+$("spw-cancel").addEventListener("click", () => {
+  if (state.user && state.user.must_change_password) return;
+  $("modal-self-password").classList.add("hidden");
+});
 $("self-password-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const errEl = $("spw-error");
@@ -3865,6 +3874,9 @@ document.querySelectorAll(".modal-backdrop").forEach((backdrop) => {
       _dtpBackdropGuard = false;
       return;
     }
+    if (backdrop.id === "modal-self-password" && state.user && state.user.must_change_password) {
+      return;
+    }
     if (backdrop.id === "modal-confirm1" || backdrop.id === "modal-confirm2") {
       closeConfirmModals();
     } else {
@@ -3876,6 +3888,8 @@ document.addEventListener("keydown", (e) => {
   if (e.key !== "Escape") return;
   if (state.dtPicker) {
     closeDateTimePicker({ revert: true });
+  } else if (!$("modal-self-password").classList.contains("hidden") && state.user && state.user.must_change_password) {
+    return;
   } else if (!$("modal-confirm1").classList.contains("hidden") || !$("modal-confirm2").classList.contains("hidden")) {
     closeConfirmModals();
   } else {

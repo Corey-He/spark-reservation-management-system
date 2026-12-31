@@ -112,11 +112,17 @@ if [ "${DRY_RUN}" -eq 1 ]; then
   echo "[rollback] dry-run 模式，以下内容将被恢复："
   [ -f "${CP_DIR}/opt-spark-booking.tar.gz" ] && echo "  - /opt/spark-booking (app/common/enforcer/notify/static/bin[/deploy])"
   [ -f "${CP_DIR}/etc-spark-booking.tar.gz" ] && echo "  - /etc/spark-booking"
-  [ -f "${CP_DIR}/system-configs.tar.gz" ] && echo "  - system-configs (etc/slurm, etc/jupyterhub, profile.d, udev, tmpfiles, systemd units, fstab, .condarc, .bashrc)"
+  [ -f "${CP_DIR}/system-configs.tar.gz" ] && echo "  - system-configs (etc/slurm, etc/jupyterhub, profile.d, udev, tmpfiles, systemd units, .condarc；保护 live etc/fstab、home/*/.bashrc 与 run/spark-booking)"
   if [ "${RESTORE_DB}" -eq 1 ] && [ -f "${CP_DIR}/booking.db" ]; then
     echo "  - /var/lib/spark-booking/booking.db (已指定 --restore-db)"
   else
     echo "  - /var/lib/spark-booking/booking.db (保留当前数据库，如需恢复请加 --restore-db)"
+  fi
+  if [ "${RESTORE_DB}" -eq 1 ] && [ -f "${CP_DIR}/metrics.db" ]; then
+    echo "  - /var/lib/spark-booking/metrics.db (已指定 --restore-db)"
+  fi
+  if [ "${RESTORE_DB}" -eq 1 ] && [ -f "${CP_DIR}/manual.tar.gz" ]; then
+    echo "  - /var/lib/spark-booking/manual (已指定 --restore-db)"
   fi
   echo "[rollback] dry-run 验证通过，未执行任何修改。"
   exit 0
@@ -146,7 +152,15 @@ fi
 
 if [ -f "${CP_DIR}/system-configs.tar.gz" ]; then
   ARCHIVE_LIST="$(tar -tzf "${CP_DIR}/system-configs.tar.gz")"
-  tar -xzf "${CP_DIR}/system-configs.tar.gz" -C /
+  TAR_EXCLUDES=(
+    --exclude='etc/fstab'
+    --exclude='home/*/.bashrc'
+    --exclude='run/spark-booking*'
+  )
+  if [ "${RESTORE_DB}" -ne 1 ]; then
+    TAR_EXCLUDES+=(--exclude='etc/systemd/system.control*')
+  fi
+  tar --no-same-owner "${TAR_EXCLUDES[@]}" -xzf "${CP_DIR}/system-configs.tar.gz" -C /
   if ! printf '%s\n' "${ARCHIVE_LIST}" | grep -qx 'etc/modprobe.d/zz-spark-gpu-permissions.conf'; then
     rm -f /etc/modprobe.d/zz-spark-gpu-permissions.conf
   fi
@@ -163,8 +177,20 @@ if [ "${RESTORE_DB}" -eq 1 ] && [ -f "${CP_DIR}/booking.db" ]; then
   chown root:root /var/lib/spark-booking/booking.db
   chmod 0600 /var/lib/spark-booking/booking.db
 fi
+if [ "${RESTORE_DB}" -eq 1 ] && [ -f "${CP_DIR}/metrics.db" ]; then
+  rm -f /var/lib/spark-booking/metrics.db-wal /var/lib/spark-booking/metrics.db-shm
+  cp -a "${CP_DIR}/metrics.db" /var/lib/spark-booking/metrics.db
+  chown root:root /var/lib/spark-booking/metrics.db
+  chmod 0600 /var/lib/spark-booking/metrics.db
+fi
+if [ "${RESTORE_DB}" -eq 1 ] && [ -f "${CP_DIR}/manual.tar.gz" ]; then
+  rm -rf /var/lib/spark-booking/manual
+  tar -xzf "${CP_DIR}/manual.tar.gz" -C /var/lib/spark-booking
+  chown -R root:root /var/lib/spark-booking/manual
+fi
 
-rm -f /run/spark-booking/enforcer.pid /run/spark-booking/slurm_active.env
+# Always clear runtime snapshots so stale status.json never triggers false hard-reclaim kills
+rm -f /run/spark-booking/enforcer.pid /run/spark-booking/slurm_active.env /run/spark-booking/status.json /run/spark-booking/metrics.json
 
 if command -v udevadm >/dev/null 2>&1; then
   udevadm control --reload-rules || true

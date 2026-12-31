@@ -1,4 +1,5 @@
 import base64
+import datetime
 import hashlib
 import hmac
 import json
@@ -23,6 +24,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from common.config import (
+    format_ts,
     get_contiguous_gap_seconds,
     get_group_policy,
     get_manual_dir,
@@ -31,6 +33,8 @@ from common.config import (
     get_slurm_default_account,
     get_status_json_path,
     get_telemetry_config,
+    get_timezone,
+    get_timezone_name,
     get_web_public_url,
     load_config,
     load_session_key,
@@ -42,6 +46,7 @@ from common.db import (
     complete_expired_active,
     db_session,
     enrich_reservation_display_bounds,
+    find_recent_ended_for_idle_carry,
     find_slot_conflict,
     find_user_pending_overlap,
     get_effective_active_reservation,
@@ -55,6 +60,7 @@ from common.db import (
 from common.metrics_store import query_metrics_history
 from common.sysops import (
     apply_slice_limits,
+    check_admin_demote_or_lock_safe,
     conda_provisioning_available,
     create_linux_user,
     ensure_slurm_account_user,
@@ -79,7 +85,7 @@ from common.sysops import (
     user_exists,
     validate_username,
 )
-from notify.dingtalk import NotificationService
+from notify.dingtalk import NotificationService, notify_async
 
 STATIC_DIR = BASE_DIR / "static"
 COOKIE_NAME = "spark_booking_session"
@@ -162,13 +168,14 @@ class _LoginRateLimiter:
                     return False
                 if not ip_dq:
                     self._by_ip.pop(ip, None)
-            user_dq = self._by_user.get(username)
-            if user_dq is not None:
-                self._prune(user_dq, now)
-                if len(user_dq) >= self.max_global_user_fails:
-                    return False
-                if not user_dq:
-                    self._by_user.pop(username, None)
+            if ip not in self._LOOPBACK_IPS:
+                user_dq = self._by_user.get(username)
+                if user_dq is not None:
+                    self._prune(user_dq, now)
+                    if len(user_dq) >= self.max_global_user_fails:
+                        return False
+                    if not user_dq:
+                        self._by_user.pop(username, None)
             return True
 
     def record_failure(self, ip: str, username: str) -> None:
@@ -181,9 +188,10 @@ class _LoginRateLimiter:
             ip_dq = self._by_ip.setdefault(ip, deque())
             self._prune(ip_dq, now)
             ip_dq.append(now)
-            user_dq = self._by_user.setdefault(username, deque())
-            self._prune(user_dq, now)
-            user_dq.append(now)
+            if ip not in self._LOOPBACK_IPS:
+                user_dq = self._by_user.setdefault(username, deque())
+                self._prune(user_dq, now)
+                user_dq.append(now)
 
     def clear(self, ip: str, username: str) -> None:
         with self._lock:
@@ -351,7 +359,8 @@ def _safe_notify(
     at_users: Optional[List[str]] = None,
 ) -> None:
     try:
-        _get_notifier().notify(
+        notify_async(
+            load_config(),
             event_type=event_type,
             title=title,
             content=content,
@@ -362,18 +371,33 @@ def _safe_notify(
         print(f"[web] notify error ({event_type}): {e}", flush=True)
 
 
-def _read_cached_gpu_snapshot(max_age_sec: int = 120) -> Dict[str, Any]:
-    """Read GPU status snapshot maintained by enforcer without ever invoking nvidia-smi."""
+def _is_https_request(request: Request) -> bool:
+    xfp = (request.headers.get("x-forwarded-proto") or "").split(",", 1)[0].strip().lower()
+    if xfp == "https":
+        return True
+    return request.url.scheme.lower() == "https"
+
+
+def _read_cached_status_snapshot(max_age_sec: int = 120) -> Optional[Dict[str, Any]]:
+    """Read full status snapshot maintained by enforcer without spawning external commands."""
     status_path = get_status_json_path()
     try:
         if status_path.exists():
             data = json.loads(status_path.read_text(encoding="utf-8"))
-            updated_at = int(data.get("updated_at") or 0)
-            gpu = data.get("gpu")
-            if isinstance(gpu, dict) and (int(time.time()) - updated_at) <= max_age_sec:
-                return gpu
+            if isinstance(data, dict):
+                updated_at = int(data.get("updated_at") or 0)
+                if (int(time.time()) - updated_at) <= max_age_sec:
+                    return data
     except (OSError, ValueError, TypeError):
         pass
+    return None
+
+
+def _read_cached_gpu_snapshot(max_age_sec: int = 120) -> Dict[str, Any]:
+    """Read GPU status snapshot maintained by enforcer without ever invoking nvidia-smi."""
+    snap = _read_cached_status_snapshot(max_age_sec=max_age_sec)
+    if snap and isinstance(snap.get("gpu"), dict):
+        return snap["gpu"]
     return {
         "available": False,
         "name": "NVIDIA GB10",
@@ -448,6 +472,15 @@ def get_current_user(request: Request) -> Dict[str, Any]:
             if int(user.get("token_version", 1)) != token_ver:
                 saw_mismatch = True
                 continue
+            if (
+                request.method in _MUTATING_METHODS
+                and request.url.path not in ("/api/me/password", "/api/logout")
+                and is_password_expired(user["username"])
+            ):
+                raise HTTPException(
+                    status_code=403,
+                    detail="请先修改初始或已过期密码后再执行此操作",
+                )
             return user
     if saw_disabled:
         raise HTTPException(status_code=401, detail="账号不存在或已禁用")
@@ -462,8 +495,8 @@ def require_admin(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str,
     return user
 
 
-def _fmt_ts(ts: int) -> str:
-    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
+def _fmt_ts(ts: int, cfg: Optional[Dict[str, Any]] = None) -> str:
+    return format_ts(ts, cfg=cfg if cfg is not None else load_config())
 
 
 def _sanitize_display_name(raw: Optional[str], fallback: str) -> str:
@@ -572,6 +605,7 @@ def public_info():
 
     return {
         "policy": {
+            "timezone": get_timezone_name(c),
             "max_booking_hours_normal": int(pol.get("max_booking_hours_normal", 48)),
             "max_advance_days": max(1, int(pol.get("max_advance_days", 14))),
             "min_booking_minutes": int(pol.get("min_booking_minutes", 15)),
@@ -630,6 +664,7 @@ def login(body: LoginReq, request: Request, response: Response):
         path="/api",
         httponly=True,
         samesite="lax",
+        secure=_is_https_request(request),
     )
     must_change_pw = is_password_expired(username)
     with db_session(immediate=True) as conn:
@@ -645,7 +680,6 @@ def logout(request: Request, response: Response):
         verified = _verify_token(tok)
         if verified:
             revoked_users.add(verified[0])
-            break
     if revoked_users:
         with db_session(immediate=True) as conn:
             for uname in revoked_users:
@@ -696,6 +730,7 @@ def self_change_password(
         path="/api",
         httponly=True,
         samesite="lax",
+        secure=_is_https_request(request),
     )
     return {"ok": True, "must_change_password": False}
 
@@ -707,7 +742,11 @@ def overview(user: Dict[str, Any] = Depends(get_current_user)):
     quotas = c.get("quotas", {})
     now = int(time.time())
     disk_mount = str(quotas.get("disk_mount", "/"))
-    all_dq = get_all_disk_quotas(disk_mount)
+    status_snap = _read_cached_status_snapshot(max_age_sec=120)
+    if status_snap and isinstance(status_snap.get("disk_quotas"), dict):
+        all_dq = status_snap["disk_quotas"]
+    else:
+        all_dq = get_all_disk_quotas(disk_mount)
     my_dq = all_dq.get(user["username"], {
         "used_gb": 0.0,
         "soft_gb": round(int(user["disk_quota_gb"]) * 0.95, 1),
@@ -734,18 +773,37 @@ def overview(user: Dict[str, Any] = Depends(get_current_user)):
             for r in conn.execute("SELECT username, display_name FROM users_meta").fetchall()
         }
 
-    slurm_jobs = get_slurm_queue()
+    if status_snap and isinstance(status_snap.get("slurm_jobs"), list):
+        slurm_jobs = [dict(j) for j in status_snap["slurm_jobs"] if isinstance(j, dict)]
+    else:
+        slurm_jobs = get_slurm_queue()
     for job in slurm_jobs:
         job["display_name"] = display_map.get(job.get("user", ""), "")
+
+    gpu_snap = (
+        status_snap["gpu"]
+        if (status_snap and isinstance(status_snap.get("gpu"), dict))
+        else {
+            "available": False,
+            "name": "NVIDIA GB10",
+            "util_percent": 0,
+            "mem_util_percent": 0,
+            "temp_c": None,
+            "power_w": None,
+            "clock_mhz": None,
+            "compute_apps": [],
+        }
+    )
 
     limit_h = int(pol.get("max_booking_hours_normal", 48))
     return {
         "server_time": now,
         "system": get_system_stats(disk_mount),
-        "gpu": _read_cached_gpu_snapshot(max_age_sec=120),
+        "gpu": gpu_snap,
         "slurm_jobs": slurm_jobs,
         "active_reservation": active_res,
         "policy": {
+            "timezone": get_timezone_name(c),
             "max_booking_hours_normal": limit_h,
             "max_advance_days": max(1, int(pol.get("max_advance_days", 14))),
             "gpu_idle_warn_minutes": int(pol.get("gpu_idle_warn_minutes", 300)),
@@ -913,13 +971,29 @@ def create_reservation(body: CreateReservationReq, user: Dict[str, Any] = Depend
             approved_by = "auto"
 
         actual_start_val = eff_start if status == "active" else None
+        carry_idle = 0
+        carry_warned = 0
+        if status == "active":
+            prev_idle = find_recent_ended_for_idle_carry(
+                conn,
+                user["username"],
+                eff_start,
+                max_gap_sec=get_contiguous_gap_seconds(c),
+            )
+            if prev_idle is not None:
+                carry_idle = int(prev_idle.get("idle_seconds") or 0)
+                carry_warned = int(prev_idle.get("warned_5h") or 0)
         cur = conn.execute(
             """
             INSERT INTO reservations
-            (username, start_ts, end_ts, purpose, status, requires_over48h, approved_by, actual_start_ts, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (username, start_ts, end_ts, purpose, status, requires_over48h, approved_by,
+             idle_seconds, warned_5h, actual_start_ts, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (user["username"], eff_start, end_ts, purpose, status, requires_over, approved_by, actual_start_val, now, now),
+            (
+                user["username"], eff_start, end_ts, purpose, status, requires_over, approved_by,
+                carry_idle, carry_warned, actual_start_val, now, now,
+            ),
         )
         res_id = cur.lastrowid
         log_audit(
@@ -1051,14 +1125,23 @@ def admin_approve(res_id: int, admin: Dict[str, Any] = Depends(require_admin)):
         new_status = "active" if int(row["start_ts"]) <= now < int(row["end_ts"]) else "approved"
         if new_status == "active":
             act_start_val = min(int(row["end_ts"]), now)
+            prev_idle = find_recent_ended_for_idle_carry(
+                conn,
+                row["username"],
+                int(row["start_ts"]),
+                max_gap_sec=get_contiguous_gap_seconds(load_config()),
+                exclude_id=res_id,
+            )
+            carry_idle = int(prev_idle.get("idle_seconds") or 0) if prev_idle is not None else 0
+            carry_warned = int(prev_idle.get("warned_5h") or 0) if prev_idle is not None else 0
             conn.execute(
                 """
                 UPDATE reservations
-                SET status=?, approved_by=?, idle_seconds=0, warned_5h=0,
+                SET status=?, approved_by=?, idle_seconds=?, warned_5h=?,
                     actual_start_ts=?, actual_end_ts=NULL, end_reason='', updated_at=?
                 WHERE id=?
                 """,
-                (new_status, admin["username"], act_start_val, now, res_id),
+                (new_status, admin["username"], carry_idle, carry_warned, act_start_val, now, res_id),
             )
         else:
             conn.execute(
@@ -1266,9 +1349,10 @@ def admin_set_role(username: str, body: RoleReq, admin: Dict[str, Any] = Depends
             raise HTTPException(status_code=404, detail="用户不存在")
         old_role = target["role"]
         if old_role == "admin" and new_role == "user":
-            remaining_admins = [a for a in list_admins(conn) if a["username"] != username]
-            if not remaining_admins:
-                raise HTTPException(status_code=400, detail="不能移除最后一名管理员")
+            remaining_admins = [a["username"] for a in list_admins(conn) if a["username"] != username]
+            ok_safe, msg_safe = check_admin_demote_or_lock_safe(username, remaining_admins, cfg=c)
+            if not ok_safe:
+                raise HTTPException(status_code=400, detail=msg_safe)
         conn.execute("UPDATE users_meta SET role=? WHERE username=?", (new_role, username))
         if old_role == "admin" and new_role == "user":
             bump_user_token_version(conn, username)
@@ -1419,29 +1503,34 @@ def admin_set_lock(username: str, body: LockReq, admin: Dict[str, Any] = Depends
     if not validate_username(username):
         raise HTTPException(status_code=404, detail="用户不存在")
     now = int(time.time())
+    c_lock = load_config()
     with db_session() as conn:
         target = get_user_meta(conn, username)
         if not target:
             raise HTTPException(status_code=404, detail="用户不存在")
         if body.disabled and target["role"] == "admin":
-            remaining_admins = [a for a in list_admins(conn) if a["username"] != username]
-            if not remaining_admins:
-                raise HTTPException(status_code=400, detail="不能禁用最后一名管理员")
+            remaining_admins = [a["username"] for a in list_admins(conn) if a["username"] != username]
+            ok_safe, msg_safe = check_admin_demote_or_lock_safe(username, remaining_admins, cfg=c_lock)
+            if not ok_safe:
+                raise HTTPException(status_code=400, detail=msg_safe)
 
     ok, msg = set_user_locked(username, body.disabled)
     if not ok:
         raise HTTPException(status_code=400, detail=msg)
 
     need_unlock_rollback = False
+    rollback_detail = "不能禁用最后一名管理员"
     was_active = False
     with db_session(immediate=True) as conn:
         target = get_user_meta(conn, username)
         if not target:
             raise HTTPException(status_code=404, detail="用户不存在")
         if body.disabled and target["role"] == "admin":
-            remaining_admins = [a for a in list_admins(conn) if a["username"] != username]
-            if not remaining_admins:
+            remaining_admins = [a["username"] for a in list_admins(conn) if a["username"] != username]
+            ok_safe, msg_safe = check_admin_demote_or_lock_safe(username, remaining_admins, cfg=c_lock)
+            if not ok_safe:
                 need_unlock_rollback = True
+                rollback_detail = msg_safe
         if not need_unlock_rollback:
             if body.disabled:
                 was_active = cancel_user_reservations(conn, username, admin["username"], "账号已被管理员禁用", now)
@@ -1456,7 +1545,7 @@ def admin_set_lock(username: str, body: LockReq, admin: Dict[str, Any] = Depends
             )
     if need_unlock_rollback:
         set_user_locked(username, False)
-        raise HTTPException(status_code=400, detail="不能禁用最后一名管理员")
+        raise HTTPException(status_code=400, detail=rollback_detail)
     if not body.disabled:
         _login_limiter.clear_user(username)
     trigger_enforcer_sync()
@@ -2204,17 +2293,18 @@ def admin_usage_distribution(
         })
     by_user.sort(key=lambda x: (-x["actual_hours"], -x["booking_count"], x["username"]))
 
-    # Build local calendar day buckets
-    start_lt = time.localtime(win_start)
-    day_cursor = int(time.mktime((start_lt.tm_year, start_lt.tm_mon, start_lt.tm_mday, 0, 0, 0, 0, 0, -1)))
-    end_lt = time.localtime(win_end - 1 if win_end > win_start else win_start)
-    last_day_start = int(time.mktime((end_lt.tm_year, end_lt.tm_mon, end_lt.tm_mday, 0, 0, 0, 0, 0, -1)))
+    # Build calendar day buckets in configured policy timezone
+    tz = get_timezone(c)
+    start_dt = datetime.datetime.fromtimestamp(win_start, tz=tz)
+    day_dt = start_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+    end_dt = datetime.datetime.fromtimestamp(win_end - 1 if win_end > win_start else win_start, tz=tz)
+    last_day_dt = end_dt.replace(hour=0, minute=0, second=0, microsecond=0)
 
     daily_buckets: List[Dict[str, Any]] = []
-    while day_cursor <= last_day_start and len(daily_buckets) < 92:
-        lt = time.localtime(day_cursor)
-        next_day = int(time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday + 1, 0, 0, 0, 0, 0, -1)))
-        d0, d1 = day_cursor, next_day
+    while day_dt <= last_day_dt and len(daily_buckets) < 92:
+        next_day_dt = day_dt + datetime.timedelta(days=1)
+        d0 = int(day_dt.timestamp())
+        d1 = int(next_day_dt.timestamp())
         d_occ = []
         d_occ_intervals = []
         for seg in occ_segments_for_days:
@@ -2229,15 +2319,15 @@ def admin_usage_distribution(
                 d_rel.append({**seg, "start_ts": max(d0, seg["start_ts"]), "end_ts": min(d1, seg["end_ts"])})
         d_actual_sec = sum(e - s for s, e in _merge_intervals(d_occ_intervals))
         daily_buckets.append({
-            "date": time.strftime("%Y-%m-%d", lt),
-            "label": time.strftime("%m/%d", lt),
+            "date": day_dt.strftime("%Y-%m-%d"),
+            "label": day_dt.strftime("%m/%d"),
             "day_start_ts": d0,
             "day_end_ts": d1,
             "actual_hours": round(d_actual_sec / 3600.0, 2),
             "segments": d_occ,
             "released_segments": d_rel,
         })
-        day_cursor = next_day
+        day_dt = next_day_dt
 
     return {
         "start_ts": win_start,

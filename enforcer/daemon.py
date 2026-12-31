@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import signal
 import sys
 import threading
@@ -13,6 +14,7 @@ if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
 from common.config import (
+    format_ts,
     get_admin_jupyter_idle_seconds,
     get_config_mtime_ns,
     get_contiguous_gap_seconds,
@@ -24,6 +26,7 @@ from common.config import (
     get_slurm_state_path,
     get_status_json_path,
     get_telemetry_config,
+    get_user_jupyter_idle_seconds,
     get_web_public_url,
     load_config,
 )
@@ -31,6 +34,7 @@ from common.db import (
     checkpoint_wal,
     db_session,
     find_recent_completed_for_continuation,
+    find_recent_ended_for_idle_carry,
     get_active_reservation,
     get_bridged_continuation,
     get_contiguous_chain_end_ts,
@@ -38,7 +42,8 @@ from common.db import (
     init_db,
     log_audit,
     run_db_maintenance,
-    sync_existing_human_users,
+    sync_existing_human_users_detailed,
+    update_bridged_idle_seconds,
 )
 from common.metrics_store import (
     init_metrics_db,
@@ -57,31 +62,101 @@ from common.sysops import (
     get_active_loginctl_users,
     get_all_disk_quotas,
     get_all_user_slice_usage,
+    get_clk_tck,
     get_cpu_freq_ghz,
     get_gpu_status,
     get_host_sensors,
     get_running_jupyter_units_cpu,
+    get_slurm_queue,
     get_system_boot_time,
     get_system_stats,
     get_uid,
     get_user_pids,
+    get_user_slice_memory_current_mb,
     hard_reclaim_user,
     has_stale_conda_provisioning,
     notify_user_ttys,
     provision_user_conda,
+    read_pid_cpu_ticks,
     read_proc_stat_totals,
+    reclaim_rogue_gpu_processes,
+    reset_slice_limits,
     seat0_gui_users_from_sessions,
     set_disk_quota,
     slurm_available,
     stop_user_jupyter_units,
+    summarize_slurm_user_allocations,
     sync_slurm_partition,
     write_slurm_active_env,
 )
-from notify.dingtalk import NotificationService
+from notify.dingtalk import NotificationService, notify_async
 
 
-def _fmt_ts(ts: int) -> str:
-    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
+def _fmt_ts(ts: int, cfg: Optional[Dict[str, Any]] = None) -> str:
+    return format_ts(ts, cfg=cfg)
+
+
+def _parse_cpu_pct(raw: Any, default_pct: int = 1600) -> int:
+    s = str(raw or "").strip()
+    if s.endswith("%"):
+        try:
+            return max(100, int(round(float(s[:-1]))))
+        except ValueError:
+            return default_pct
+    return default_pct
+
+
+def _parse_mem_mb(raw: Any, default_mb: int = 102400) -> int:
+    s = str(raw or "").strip().upper()
+    try:
+        if s.endswith("T"):
+            return max(512, int(round(float(s[:-1]) * 1024 * 1024)))
+        if s.endswith("G"):
+            return max(512, int(round(float(s[:-1]) * 1024)))
+        if s.endswith("M"):
+            return max(512, int(round(float(s[:-1]))))
+        if s.endswith("K"):
+            return max(512, int(round(float(s[:-1]) / 1024)))
+    except ValueError:
+        pass
+    return default_mb
+
+
+def _has_active_gpu_slurm_job(slurm_jobs: list, username: str) -> bool:
+    for job in slurm_jobs or []:
+        if str(job.get("user") or "").strip() != username:
+            continue
+        state = str(job.get("state") or "").strip().upper()
+        if state not in ("RUNNING", "COMPLETING"):
+            continue
+        gres = str(job.get("gres") or "").strip().lower()
+        if "gpu" in gres and not re.search(r"gpu(?::[a-z0-9_.-]+)*[:=]0(?:\b|\()", gres):
+            return True
+    return False
+
+
+def _effective_booked_quota(
+    booked_cfg: Dict[str, Any],
+    alloc_info: Optional[Dict[str, Any]],
+    current_slice_mem_mb: int = 0,
+) -> Tuple[str, Dict[str, Any]]:
+    if not alloc_info or (int(alloc_info.get("mem_mb") or 0) <= 0 and int(alloc_info.get("cpus") or 0) <= 0):
+        return "booked", booked_cfg
+    base_cpu = _parse_cpu_pct(booked_cfg.get("cpu_quota"), 1600)
+    base_mem_mb = _parse_mem_mb(booked_cfg.get("memory_max"), 102400)
+    eff_cpu = max(200, base_cpu - int(alloc_info.get("cpus") or 0) * 100)
+    if int(current_slice_mem_mb) > 0:
+        raw_floor_mb = max(4096, ((int(current_slice_mem_mb) + 2048 + 511) // 512) * 512)
+    else:
+        raw_floor_mb = 4096
+    min_safe_mem_mb = min(base_mem_mb, raw_floor_mb)
+    eff_mem_mb = max(min_safe_mem_mb, base_mem_mb - int(alloc_info.get("mem_mb") or 0))
+    eff_high_mb = max(3600, eff_mem_mb - 512)
+    eff_cfg = dict(booked_cfg)
+    eff_cfg["cpu_quota"] = f"{eff_cpu}%"
+    eff_cfg["memory_max"] = f"{eff_mem_mb}M"
+    eff_cfg["memory_high"] = f"{eff_high_mb}M"
+    return f"booked:{eff_cpu}%:{eff_mem_mb}M", eff_cfg
 
 
 def _fmt_hours(sec: int) -> str:
@@ -134,6 +209,8 @@ class EnforcerDaemon:
         self._desired_acl_user: Optional[str] = self.last_active_user
         self._force_reload_config: bool = False
         self._last_maintenance_ts: int = 0
+        self._last_slice_refresh_ts: int = 0
+        self._last_slurm_jobs: list = []
         self.last_active_res_id: Optional[int] = None
         self.last_slice_applied: Dict[int, str] = {}
         self.synced_slurm_users: Dict[str, str] = {}
@@ -142,8 +219,35 @@ class EnforcerDaemon:
         self._conda_recovery_started: set = set()
         self._prev_cpu_totals: Optional[Tuple[int, int]] = None
         self._prev_user_cpu: Dict[int, Tuple[int, float]] = {}
+        self._prev_gpu_app_ticks: Dict[int, Tuple[int, int]] = {}
         self._metrics_history: Deque[Dict[str, Any]] = deque(warm_samples, maxlen=360)
         self._last_history_bucket: Optional[int] = None
+
+    def _refresh_gpu_app_cpu_activity(self, gpu: Dict[str, Any], now: int) -> set:
+        active_users = set()
+        cur_ticks: Dict[int, Tuple[int, int]] = {}
+        clk_tck = max(1, get_clk_tck())
+        for app in gpu.get("compute_apps") or []:
+            try:
+                pid = int(app.get("pid") or 0)
+            except (TypeError, ValueError):
+                continue
+            if pid <= 0:
+                continue
+            uname = str(app.get("username") or "").strip()
+            ticks = read_pid_cpu_ticks(pid)
+            if ticks is None:
+                continue
+            cur_ticks[pid] = (ticks, now)
+            prev = self._prev_gpu_app_ticks.get(pid)
+            if prev is not None:
+                prev_ticks, prev_ts = prev
+                if now > prev_ts and ticks >= prev_ticks:
+                    cores = (ticks - prev_ticks) / ((now - prev_ts) * clk_tck)
+                    if cores >= 0.10 and uname:
+                        active_users.add(uname)
+        self._prev_gpu_app_ticks = cur_ticks
+        return active_users
 
     def _read_last_slurm_chain(self) -> Tuple[Optional[str], Optional[int]]:
         state_path = get_slurm_state_path()
@@ -218,7 +322,8 @@ class EnforcerDaemon:
         at_users: Optional[list] = None,
     ) -> None:
         try:
-            self.notifier.notify(
+            notify_async(
+                self.cfg,
                 event_type=event_type,
                 title=title,
                 content=content,
@@ -241,6 +346,8 @@ class EnforcerDaemon:
         next_res: Optional[Dict[str, Any]],
         gpu: Dict[str, Any],
         now: int,
+        disk_quotas: Optional[Dict[str, Any]] = None,
+        slurm_jobs: Optional[list] = None,
     ) -> None:
         run_dir = get_run_dir()
         status_path = get_status_json_path()
@@ -277,6 +384,10 @@ class EnforcerDaemon:
             "admin_unbooked_resource_desc": _format_cpu_mem_desc(quotas.get("admin_unbooked")),
             "slurm_enabled": slurm_available(),
         }
+        if disk_quotas is not None:
+            payload["disk_quotas"] = disk_quotas
+        if slurm_jobs is not None:
+            payload["slurm_jobs"] = slurm_jobs
         tmp = status_path.with_suffix(".tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         os.chmod(tmp, 0o644)
@@ -345,7 +456,10 @@ class EnforcerDaemon:
                 username,
                 json.dumps({"reason": reason, **res}, ensure_ascii=False),
             )
-        self.last_slice_applied[uid] = "admin_unbooked" if is_admin else "user_unbooked"
+        if res.get("slice_ok", True):
+            self.last_slice_applied[uid] = "admin_unbooked" if is_admin else "user_unbooked"
+        else:
+            self.last_slice_applied.pop(uid, None)
         gpu_cleaned = len(res.get("gpu_termed", [])) + len(res.get("gpu_killed", []))
         self._safe_notify(
             event_type="hard_reclaim",
@@ -377,6 +491,8 @@ class EnforcerDaemon:
         idle_warn_sec = int(pol.get("gpu_idle_warn_minutes", 300)) * 60
         idle_cancel_sec = int(pol.get("gpu_idle_cancel_minutes", 360)) * 60
         idle_util_thresh = int(pol.get("gpu_idle_util_threshold", 5))
+        ignore_ctx_only = bool(pol.get("gpu_idle_ignore_context_only", True))
+        share_slurm_quota = bool(pol.get("share_booked_quota_with_slurm", True))
         unbooked_warn_sec = int(pol.get("unbooked_login_warn_minutes", 330)) * 60
         unbooked_max_sec = int(pol.get("unbooked_login_max_minutes", 360)) * 60
         pre_start_sec = int(pol.get("pre_start_remind_minutes", 10)) * 60
@@ -391,6 +507,7 @@ class EnforcerDaemon:
         expired_active_list = []
         notify_queue = []
         tty_notify_queue = []
+        stale_uids = []
 
         gpu: Dict[str, Any]
         with self._gpu_lock:
@@ -400,9 +517,11 @@ class EnforcerDaemon:
             if not pre_acl_ok:
                 print(f"[enforcer] immediate post-nvidia-smi apply_gpu_acls failed: {pre_acl_msg}", flush=True)
         gpu_available = bool(gpu.get("available"))
+        slurm_jobs = get_slurm_queue() if slurm_available() else []
+        cpu_active_gpu_users = self._refresh_gpu_app_cpu_activity(gpu, now) if gpu_available else set()
 
         with db_session(immediate=True) as conn:
-            sync_existing_human_users(conn, default_disk_gb)
+            _, _, stale_uids = sync_existing_human_users_detailed(conn, default_disk_gb)
 
             # 1. Expire stale pending_approval
             expired_pending = conn.execute(
@@ -509,9 +628,20 @@ class EnforcerDaemon:
                         int(r["start_ts"]),
                         max_gap_sec=contiguous_gap_sec,
                     )
+                    prev_idle = (
+                        prev_cont
+                        if prev_cont is not None
+                        else find_recent_ended_for_idle_carry(
+                            conn,
+                            r["username"],
+                            int(r["start_ts"]),
+                            max_gap_sec=contiguous_gap_sec,
+                            exclude_id=int(r["id"]),
+                        )
+                    )
+                    carry_idle = int(prev_idle.get("idle_seconds") or 0) if prev_idle is not None else 0
+                    carry_warned = int(prev_idle.get("warned_5h") or 0) if prev_idle is not None else 0
                     if prev_cont is not None:
-                        carry_idle = int(prev_cont.get("idle_seconds") or 0)
-                        carry_warned = int(prev_cont.get("warned_5h") or 0)
                         act_start_val = min(int(r["end_ts"]), now)
                         conn.execute(
                             """
@@ -528,25 +658,25 @@ class EnforcerDaemon:
                             f"连续预约已无缝衔接：{r['username']}",
                             (
                                 f"预约人员：`{r['username']}`\n\n"
-                                f"续接时段：`{_fmt_ts(r['start_ts'])}` ~ `{_fmt_ts(r['end_ts'])}`\n\n"
+                                f"续接时段：`{_fmt_ts(r['start_ts'], self.cfg)}` ~ `{_fmt_ts(r['end_ts'], self.cfg)}`\n\n"
                                 f"已保留 GPU 使用权限与运行中任务（**{booked_desc} / 独占 GPU**），不会中断当前计算。若 GPU 连续空闲超过 {idle_cancel_h} 小时将自动释放预约。"
                             ),
                             r["username"],
                         ))
                         tty_notify_queue.append((
                             r["username"],
-                            f"连续预约 #{r['id']} 已无缝衔接（至 {_fmt_ts(r['end_ts'])}），GPU 与运行中任务已持续保留。",
+                            f"连续预约 #{r['id']} 已无缝衔接（至 {_fmt_ts(r['end_ts'], self.cfg)}），GPU 与运行中任务已持续保留。",
                         ))
                     else:
                         act_start_val = min(int(r["end_ts"]), now)
                         conn.execute(
                             """
                             UPDATE reservations
-                            SET status='active', idle_seconds=0, warned_5h=0,
+                            SET status='active', idle_seconds=?, warned_5h=?,
                                 actual_start_ts=?, actual_end_ts=NULL, end_reason='', updated_at=?
                             WHERE id=?
                             """,
-                            (act_start_val, now, r["id"]),
+                            (carry_idle, carry_warned, act_start_val, now, r["id"]),
                         )
                         log_audit(conn, "enforcer", "booking_activated", r["username"], f"res#{r['id']}")
                         notify_queue.append((
@@ -554,14 +684,14 @@ class EnforcerDaemon:
                             f"预约已生效：{r['username']}",
                             (
                                 f"预约人员：`{r['username']}`\n\n"
-                                f"时段：`{_fmt_ts(r['start_ts'])}` ~ `{_fmt_ts(r['end_ts'])}`\n\n"
+                                f"时段：`{_fmt_ts(r['start_ts'], self.cfg)}` ~ `{_fmt_ts(r['end_ts'], self.cfg)}`\n\n"
                                 f"已解锁 **{booked_desc} / 独占 GPU**。若 GPU 连续空闲超过 {idle_cancel_h} 小时将自动释放预约。"
                             ),
                             r["username"],
                         ))
                         tty_notify_queue.append((
                             r["username"],
-                            f"你的预约 #{r['id']} 已生效（至 {_fmt_ts(r['end_ts'])}），已解锁 {booked_desc} / 独占 GPU。",
+                            f"你的预约 #{r['id']} 已生效（至 {_fmt_ts(r['end_ts'], self.cfg)}），已解锁 {booked_desc} / 独占 GPU。",
                         ))
 
             # 5. GPU idle tracking for current active reservation
@@ -570,20 +700,49 @@ class EnforcerDaemon:
             if active_res:
                 act_user = active_res["username"]
                 cur_idle = int(active_res["idle_seconds"])
+                cur_warned = int(active_res["warned_5h"])
+                if (
+                    self.last_active_res_id != active_res["id"]
+                    and cur_idle == 0
+                    and (now - int(active_res.get("created_at") or 0)) <= 120
+                ):
+                    prev_idle = find_recent_ended_for_idle_carry(
+                        conn,
+                        act_user,
+                        int(active_res["start_ts"]),
+                        max_gap_sec=contiguous_gap_sec,
+                        exclude_id=int(active_res["id"]),
+                    )
+                    if prev_idle is not None:
+                        cur_idle = max(cur_idle, int(prev_idle.get("idle_seconds") or 0))
+                        cur_warned = max(cur_warned, int(prev_idle.get("warned_5h") or 0))
                 if not gpu_available:
                     print("[enforcer] warning: nvidia-smi unavailable; pausing GPU idle counter", flush=True)
                     new_idle = cur_idle
-                    new_warned = int(active_res["warned_5h"])
+                    new_warned = cur_warned
                 else:
-                    has_user_gpu_app = any(
-                        app.get("username") == act_user for app in gpu.get("compute_apps", [])
-                    )
-                    is_idle = (not has_user_gpu_app) and (int(gpu.get("util_percent", 0)) < idle_util_thresh)
+                    gpu_util = int(gpu.get("util_percent", 0))
+                    gpu_mem_util = int(gpu.get("mem_util_percent", 0))
+                    if ignore_ctx_only:
+                        has_active_gpu_workload = (
+                            _has_active_gpu_slurm_job(slurm_jobs, act_user)
+                            or (act_user in cpu_active_gpu_users)
+                        )
+                        is_idle = (
+                            (gpu_util < idle_util_thresh)
+                            and (gpu_mem_util < idle_util_thresh)
+                            and (not has_active_gpu_workload)
+                        )
+                    else:
+                        has_user_gpu_app = any(
+                            app.get("username") == act_user for app in gpu.get("compute_apps", [])
+                        )
+                        is_idle = (not has_user_gpu_app) and (gpu_util < idle_util_thresh)
                     if self.last_active_res_id == active_res["id"]:
                         new_idle = cur_idle + delta if is_idle else 0
                     else:
                         new_idle = cur_idle if is_idle else 0
-                    new_warned = int(active_res["warned_5h"]) if is_idle else 0
+                    new_warned = cur_warned if is_idle else 0
 
                 if gpu_available and new_idle >= idle_cancel_sec:
                     act_s = int(active_res["actual_start_ts"] if active_res.get("actual_start_ts") is not None else active_res["start_ts"])
@@ -653,6 +812,30 @@ class EnforcerDaemon:
                 effective_res = active_res
             elif not idle_cancelled:
                 effective_res = get_bridged_continuation(conn, now=now, max_gap_sec=contiguous_gap_sec)
+                if effective_res is not None and gpu_available:
+                    gpu_util = int(gpu.get("util_percent", 0))
+                    gpu_mem_util = int(gpu.get("mem_util_percent", 0))
+                    if ignore_ctx_only:
+                        br_user = effective_res["username"]
+                        br_has_active_gpu_workload = (
+                            _has_active_gpu_slurm_job(slurm_jobs, br_user)
+                            or (br_user in cpu_active_gpu_users)
+                        )
+                        br_idle = (
+                            (gpu_util < idle_util_thresh)
+                            and (gpu_mem_util < idle_util_thresh)
+                            and (not br_has_active_gpu_workload)
+                        )
+                    else:
+                        has_br_app = any(
+                            app.get("username") == effective_res["username"] for app in gpu.get("compute_apps", [])
+                        )
+                        br_idle = (not has_br_app) and (gpu_util < idle_util_thresh)
+                    br_new_idle = (int(effective_res.get("idle_seconds") or 0) + delta) if br_idle else 0
+                    br_new_warned = int(effective_res.get("warned_5h") or 0) if br_idle else 0
+                    update_bridged_idle_seconds(conn, int(effective_res["prev_id"]), br_new_idle, br_new_warned)
+                    effective_res["idle_seconds"] = br_new_idle
+                    effective_res["warned_5h"] = br_new_warned
             else:
                 effective_res = None
 
@@ -692,12 +875,12 @@ class EnforcerDaemon:
                     conn.execute("UPDATE reservations SET warned_pre_start=1 WHERE id=?", (r["id"],))
                     tty_notify_queue.append((
                         r["username"],
-                        f"你的预约 #{r['id']} 将于 {_fmt_ts(r['start_ts'])} 开始。",
+                        f"你的预约 #{r['id']} 将于 {_fmt_ts(r['start_ts'], self.cfg)} 开始。",
                     ))
                     notify_queue.append((
                         "pre_start_remind",
                         f"预约即将开始：{r['username']}",
-                        f"预约 #{r['id']} 将于 `{_fmt_ts(r['start_ts'])}` 开始，请准备上线。",
+                        f"预约 #{r['id']} 将于 `{_fmt_ts(r['start_ts'], self.cfg)}` 开始，请准备上线。",
                         r["username"],
                     ))
 
@@ -723,12 +906,12 @@ class EnforcerDaemon:
                     conn.execute("UPDATE reservations SET warned_pre_end=1 WHERE id=?", (r["id"],))
                     tty_notify_queue.append((
                         r["username"],
-                        f"注意：你的预约 #{r['id']} 将于 {_fmt_ts(r['end_ts'])} 到期，届时将收回 GPU 使用权限并清理运行中的计算任务，请及时保存结果。",
+                        f"注意：你的预约 #{r['id']} 将于 {_fmt_ts(r['end_ts'], self.cfg)} 到期，届时将收回 GPU 使用权限并清理运行中的计算任务，请及时保存结果。",
                     ))
                     notify_queue.append((
                         "pre_end_remind",
                         f"预约即将到期：{r['username']}",
-                        f"预约 #{r['id']} 将于 `{_fmt_ts(r['end_ts'])}` 到期，届时将收回 GPU 使用权限并恢复默认资源限制，请及时保存结果。",
+                        f"预约 #{r['id']} 将于 `{_fmt_ts(r['end_ts'], self.cfg)}` 到期，届时将收回 GPU 使用权限并恢复默认资源限制，请及时保存结果。",
                         r["username"],
                     ))
 
@@ -785,11 +968,13 @@ class EnforcerDaemon:
                 job_ids = ", ".join(f"#{j['job_id']}" for j in ext_res["extended"])
                 tty_notify_queue.append((
                     current_active_user,
-                    f"已自动将你连续预约内的 Slurm 作业（{job_ids}）最大运行时长延长至 {_fmt_ts(effective_end_ts)}。",
+                    f"已自动将你连续预约内的 Slurm 作业（{job_ids}）最大运行时长延长至 {_fmt_ts(effective_end_ts, self.cfg)}。",
                 ))
             if ext_res.get("errors"):
                 print(f"[enforcer] extend_slurm_user_jobs errors: {ext_res['errors']}", flush=True)
         self._last_slurm_chain = (current_active_user, effective_end_ts)
+        for stale_uid in stale_uids:
+            reset_slice_limits(stale_uid)
         for uname, msg in tty_notify_queue:
             notify_user_ttys(uname, msg)
         for uname, reason in reclaim_queue:
@@ -806,7 +991,12 @@ class EnforcerDaemon:
         sync_slurm_partition(current_active_user)
         self.last_active_user = current_active_user
 
-        # Reconcile slices, disk quotas, and unbooked 6h login eviction (external ops outside DB tx)
+        # Periodically invalidate cached slice modes to heal external drift
+        if now - self._last_slice_refresh_ts >= 600:
+            self._last_slice_refresh_ts = now
+            self.last_slice_applied.clear()
+
+        # Reconcile slices, disk quotas, Slurm steady-state patrol, and unbooked 6h login eviction
         disk_quotas = get_all_disk_quotas(disk_mount)
         sessions_by_user = get_active_loginctl_users()
         boot_ts = get_system_boot_time()
@@ -816,6 +1006,28 @@ class EnforcerDaemon:
 
         active_usernames = {u["username"] for u in users}
         active_uids = {int(u["uid"]) for u in users}
+        reclaimed_set = {u for u, _ in reclaim_queue}
+
+        # Steady-state patrol: cancel stray Slurm jobs & rogue GPU processes of non-booked users
+        stray_slurm_users = {
+            str(j.get("user") or "").strip()
+            for j in slurm_jobs
+            if str(j.get("user") or "").strip() in active_usernames
+            and str(j.get("user") or "").strip() != current_active_user
+            and str(j.get("user") or "").strip() not in reclaimed_set
+        }
+        for stray_u in sorted(stray_slurm_users):
+            cancel_slurm_user_jobs(stray_u, wait_seconds=5.0)
+        if gpu_available:
+            reclaim_rogue_gpu_processes(gpu, current_active_user, skip_users=reclaimed_set)
+
+        cancelled_slurm_users = reclaimed_set | stray_slurm_users
+        live_slurm_jobs = [
+            j for j in slurm_jobs
+            if str(j.get("user") or "").strip() not in cancelled_slurm_users
+        ]
+        self._last_slurm_jobs = list(live_slurm_jobs)
+        slurm_alloc_map = summarize_slurm_user_allocations(live_slurm_jobs)
         for stale_uid in [k for k in self.last_slice_applied if k not in active_uids]:
             self.last_slice_applied.pop(stale_uid, None)
         for stale_uid in [k for k in self._prev_user_cpu if k not in active_uids]:
@@ -826,7 +1038,12 @@ class EnforcerDaemon:
             self._admin_jh_idle.pop(stale_uname, None)
 
         admin_jh_idle_sec = get_admin_jupyter_idle_seconds(self.cfg)
-        jh_cpu_map = get_running_jupyter_units_cpu() if admin_jh_idle_sec > 0 else {}
+        user_jh_idle_sec = get_user_jupyter_idle_seconds(self.cfg)
+        jh_cpu_map = (
+            get_running_jupyter_units_cpu()
+            if (admin_jh_idle_sec > 0 or user_jh_idle_sec > 0)
+            else {}
+        )
         gpu_active_users = {app.get("username") for app in (gpu.get("compute_apps") or []) if app.get("username")}
         conda_avail = conda_provisioning_available()
 
@@ -836,8 +1053,17 @@ class EnforcerDaemon:
             uid = int(u["uid"])
             is_admin = u["role"] == "admin"
             if uname == current_active_user:
-                mode = "booked"
-                q_cfg = quotas["booked"]
+                if share_slurm_quota:
+                    alloc_u = slurm_alloc_map.get(uname)
+                    cur_slice_mb = get_user_slice_memory_current_mb(uid) if alloc_u else 0
+                    mode, q_cfg = _effective_booked_quota(
+                        quotas["booked"],
+                        alloc_u,
+                        current_slice_mem_mb=cur_slice_mb,
+                    )
+                else:
+                    mode = "booked"
+                    q_cfg = quotas["booked"]
             elif is_admin:
                 mode = "admin_unbooked"
                 q_cfg = quotas["admin_unbooked"]
@@ -886,7 +1112,8 @@ class EnforcerDaemon:
                     daemon=True,
                 ).start()
 
-            if admin_jh_idle_sec > 0 and is_admin and uname != current_active_user and uname in jh_cpu_map:
+            jh_idle_limit = admin_jh_idle_sec if is_admin else user_jh_idle_sec
+            if jh_idle_limit > 0 and uname != current_active_user and uname in jh_cpu_map:
                 _, cur_cpu_ns = jh_cpu_map[uname]
                 if uname in gpu_active_users:
                     self._admin_jh_idle[uname] = (cur_cpu_ns, 0)
@@ -897,24 +1124,26 @@ class EnforcerDaemon:
                     else:
                         cpu_cores = (cur_cpu_ns - prev_jh[0]) / (max(1, delta) * 1e9)
                         new_jh_idle = (prev_jh[1] + delta) if cpu_cores < 0.02 else 0
-                    if new_jh_idle >= admin_jh_idle_sec:
+                    if new_jh_idle >= jh_idle_limit:
                         stopped = stop_user_jupyter_units(uname, uid)
                         self._admin_jh_idle.pop(uname, None)
                         if stopped:
                             idle_h = _fmt_hours(new_jh_idle)
+                            audit_action = "admin_jupyter_idle_stopped" if is_admin else "user_jupyter_idle_stopped"
+                            role_label = "管理员" if is_admin else "普通用户"
                             with db_session(immediate=True) as conn:
                                 log_audit(
                                     conn,
                                     "enforcer",
-                                    "admin_jupyter_idle_stopped",
+                                    audit_action,
                                     uname,
                                     f"idle_seconds={new_jh_idle}",
                                 )
                             self._safe_notify(
-                                event_type="admin_jupyter_idle_stopped",
+                                event_type=audit_action,
                                 title=f"已自动停止空闲 JupyterLab：{uname}",
                                 content=(
-                                    f"管理员 `{uname}` 未预约期间的 JupyterLab 实例已连续空闲约 {idle_h} 小时，"
+                                    f"{role_label} `{uname}` 未预约期间的 JupyterLab 实例已连续空闲约 {idle_h} 小时，"
                                     f"已自动释放内存（SSH 会话与本地桌面不受影响，需要时可重新打开 JupyterHub）。"
                                 ),
                                 target_user=uname,
@@ -1005,7 +1234,14 @@ class EnforcerDaemon:
                 at_users=[uname],
             )
 
-        self._write_status_json(effective_res, next_res, gpu, now)
+        self._write_status_json(
+            effective_res,
+            next_res,
+            gpu,
+            now,
+            disk_quotas=disk_quotas,
+            slurm_jobs=live_slurm_jobs,
+        )
 
         # Periodic lightweight DB retention & WAL checkpoint (every 6 hours)
         if now - self._last_maintenance_ts >= 6 * 3600:
@@ -1068,7 +1304,12 @@ class EnforcerDaemon:
             )
             active_user = active_res["username"] if active_res else None
 
-        usage_map = get_all_user_slice_usage(users, sessions_by_user=sessions_by_user)
+        slurm_jobs_live = list(self._last_slurm_jobs)
+        usage_map = get_all_user_slice_usage(
+            users,
+            sessions_by_user=sessions_by_user,
+            slurm_jobs=slurm_jobs_live,
+        )
         gpu_apps = gpu.get("compute_apps", []) or []
         users_live = []
         for u in users:
@@ -1194,7 +1435,8 @@ class EnforcerDaemon:
         self._write_pid()
         signal.signal(signal.SIGTERM, self._handle_stop)
         signal.signal(signal.SIGINT, self._handle_stop)
-        signal.signal(signal.SIGUSR1, self._handle_sync)
+        if hasattr(signal, "SIGUSR1"):
+            signal.signal(signal.SIGUSR1, self._handle_sync)
         telemetry_thread = threading.Thread(
             target=self._telemetry_loop,
             name="spark-telemetry",

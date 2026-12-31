@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Spark GPU 服务器预约系统</title>
-  <link rel="stylesheet" href="/static/style.css?v=20261231a" />
+  <link rel="stylesheet" href="/static/style.css?v=20261231c" />
 </head>
 <body>
   <!-- 登录页：单屏居中 macOS / iCloud 风格 -->
@@ -846,19 +846,9 @@
             <span class="modal-book-title">拖选预约时段</span>
             <span id="drag-range-readout" class="drag-range-readout">--</span>
           </div>
-          <div class="modal-quick-row">
-            <div class="quick-inline" id="start-quick-btns">
-              <button type="button" class="btn chip hidden" id="btn-start-now" data-start-mode="now">现在</button>
-              <button type="button" class="btn chip hidden" id="btn-start-after-active" data-start-mode="after_active">接档</button>
-            </div>
-            <div class="quick-inline" id="dur-quick-btns">
-              <button type="button" class="btn chip" data-dur="2">2h</button>
-              <button type="button" class="btn chip" data-dur="4">4h</button>
-              <button type="button" class="btn chip" data-dur="8">8h</button>
-              <button type="button" class="btn chip" data-dur="12">12h</button>
-              <button type="button" class="btn chip" data-dur="24">24h</button>
-              <button type="button" class="btn chip" data-dur="48">48h</button>
-            </div>
+          <div class="quick-inline" id="start-quick-btns">
+            <button type="button" class="btn chip start-chip hidden" id="btn-start-now" data-start-mode="now">现在</button>
+            <button type="button" class="btn chip start-chip hidden" id="btn-start-after-active" data-start-mode="after_active">接档</button>
           </div>
         </div>
 
@@ -867,7 +857,20 @@
           <div class="timeline-axis"><span>00:00</span><span>04:00</span><span>08:00</span><span>12:00</span><span>16:00</span><span>20:00</span><span>24:00</span></div>
         </div>
 
-        <div id="day-detail-free-gaps" class="day-detail-free-gaps"></div>
+        <div class="modal-quick-toolbar">
+          <div id="day-detail-free-gaps" class="day-detail-free-gaps"></div>
+          <div class="modal-dur-group">
+            <span class="fine-print muted dur-group-label">时长</span>
+            <div class="dur-seg-group" id="dur-quick-btns" role="group" aria-label="快捷时长">
+              <button type="button" class="dur-seg-btn" data-dur="2">2h</button>
+              <button type="button" class="dur-seg-btn" data-dur="4">4h</button>
+              <button type="button" class="dur-seg-btn" data-dur="8">8h</button>
+              <button type="button" class="dur-seg-btn" data-dur="12">12h</button>
+              <button type="button" class="dur-seg-btn" data-dur="24">24h</button>
+              <button type="button" class="dur-seg-btn" data-dur="48">48h</button>
+            </div>
+          </div>
+        </div>
 
         <div class="modal-book-inputs">
           <div class="modal-input-col">
@@ -1107,6 +1110,6 @@
   </div>
 
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
-  <script src="/static/app.js?v=20261231a"></script>
+  <script src="/static/app.js?v=20261231c"></script>
 </body>
 </html>
