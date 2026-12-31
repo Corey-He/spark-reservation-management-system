@@ -1,12 +1,17 @@
 import copy
 import os
+import re
 import secrets
 import sys
 import threading
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import yaml
+
+GROUPNAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+DEFAULT_USER_GROUPS = ["sparkusers"]
+DEFAULT_ADMIN_EXTRA_GROUPS = ["sudo"]
 
 CONFIG_PATH = Path(os.environ.get("SPARK_BOOKING_CONFIG", "/etc/spark-booking/config.yaml"))
 SESSION_KEY_PATH = Path(os.environ.get("SPARK_BOOKING_SESSION_KEY", "/etc/spark-booking/session.key"))
@@ -235,3 +240,28 @@ def get_admin_jupyter_idle_seconds(cfg: Dict[str, Any]) -> int:
     except (TypeError, ValueError):
         mins = 360
     return max(0, mins) * 60
+
+
+def _clean_group_list(raw: Any, defaults: List[str]) -> List[str]:
+    if raw is None:
+        return list(defaults)
+    items = raw if isinstance(raw, (list, tuple, set)) else [raw]
+    out: List[str] = []
+    seen = set()
+    for it in items:
+        name = str(it or "").strip()
+        if not name or not GROUPNAME_RE.match(name) or name in seen:
+            continue
+        seen.add(name)
+        out.append(name)
+    return out
+
+
+def get_group_policy(cfg: Dict[str, Any]) -> Dict[str, List[str]]:
+    pol = (cfg or {}).get("policy", {}) or {}
+    user_groups = _clean_group_list(pol.get("user_default_groups"), DEFAULT_USER_GROUPS)
+    admin_extras = _clean_group_list(pol.get("admin_extra_groups"), DEFAULT_ADMIN_EXTRA_GROUPS)
+    return {
+        "user_default_groups": user_groups,
+        "admin_extra_groups": admin_extras,
+    }

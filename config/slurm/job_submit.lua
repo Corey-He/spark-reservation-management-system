@@ -1,6 +1,7 @@
 -- spark-booking Slurm job_submit plugin (pure Lua 5.1, no external dependencies)
 local STATE_FILE = "/run/spark-booking/slurm_active.env"
 local DEFAULT_WEB = "http://127.0.0.1:8080"
+local GPU_MIN_MEM_MB = 30720 -- 30 GiB minimum memory for GPU jobs on unified memory host
 
 local function read_state()
     local st = {
@@ -30,6 +31,173 @@ local function read_state()
     end
     f:close()
     return st
+end
+
+local function is_val_set(v)
+    return v ~= nil and v ~= slurm.NO_VAL and v ~= slurm.NO_VAL64
+end
+
+local function fmt_mem_mb(mb)
+    if mb == nil or mb <= 0 then
+        return "0M"
+    end
+    if mb >= 1024 and mb % 1024 == 0 then
+        return string.format("%dG", math.floor(mb / 1024))
+    elseif mb >= 1024 then
+        return string.format("%.1fG", mb / 1024)
+    end
+    return string.format("%dM", math.floor(mb))
+end
+
+local function count_gpu_in_spec(spec)
+    if type(spec) ~= "string" or spec == "" then
+        return 0
+    end
+    local total = 0
+    for item in string.gmatch(spec, "[^,]+") do
+        local trimmed = string.match(item, "^%s*(.-)%s*$")
+        local lower = string.lower(trimmed)
+        -- Match forms: gpu, gpu:2, gpu:gb10:1, gres:gpu:1, gres/gpu:gb10:1, gpu=1, etc.
+        local is_gpu = (
+            lower == "gpu"
+            or string.match(lower, "^gpu[:=]") ~= nil
+            or string.match(lower, "^gres[:/]gpu$") ~= nil
+            or string.match(lower, "^gres[:/]gpu[:=]") ~= nil
+        )
+        if is_gpu then
+            local tail = string.match(lower, "[:=](%d+)$")
+            if tail ~= nil then
+                total = total + (tonumber(tail) or 0)
+            else
+                total = total + 1
+            end
+        end
+    end
+    return total
+end
+
+local function get_requested_gpu_count(desc)
+    if desc == nil then
+        return 0
+    end
+    local fields = {
+        desc.tres_per_node,
+        desc.tres_per_job,
+        desc.tres_per_socket,
+        desc.tres_per_task,
+        desc.gres,
+        desc.tres_req_str,
+    }
+    local max_cnt = 0
+    for i = 1, 6 do
+        local c = count_gpu_in_spec(fields[i])
+        if c > max_cnt then
+            max_cnt = c
+        end
+    end
+    return max_cnt
+end
+
+local function estimate_node_cpus(job_desc, job_rec)
+    local mc = job_desc.min_cpus
+    if is_val_set(mc) and mc > 0 then
+        return math.floor(mc)
+    end
+    local nt = job_desc.num_tasks
+    local cpt = job_desc.cpus_per_task
+    if is_val_set(nt) and nt > 0 and is_val_set(cpt) and cpt > 0 then
+        return math.floor(nt * cpt)
+    end
+    if is_val_set(cpt) and cpt > 0 then
+        return math.floor(cpt)
+    end
+    if is_val_set(nt) and nt > 0 then
+        return math.floor(nt)
+    end
+    if job_rec ~= nil then
+        if is_val_set(job_rec.min_cpus) and job_rec.min_cpus > 0 then
+            return math.floor(job_rec.min_cpus)
+        end
+        if is_val_set(job_rec.cpus_per_task) and job_rec.cpus_per_task > 0 then
+            return math.floor(job_rec.cpus_per_task)
+        end
+    end
+    return 1
+end
+
+local function enforce_gpu_min_memory(job_desc, job_rec, is_modify)
+    local gpu_cnt = get_requested_gpu_count(job_desc)
+    if is_modify and gpu_cnt == 0 and job_rec ~= nil then
+        gpu_cnt = get_requested_gpu_count(job_rec)
+    end
+    if gpu_cnt <= 0 then
+        return
+    end
+
+    if is_val_set(job_desc.min_mem_per_node) then
+        local orig = math.floor(job_desc.min_mem_per_node)
+        if orig > 0 and orig < GPU_MIN_MEM_MB then
+            job_desc.min_mem_per_node = GPU_MIN_MEM_MB
+            slurm.log_user(
+                "spark-booking: 统一内存架构下申请 GPU 的作业至少需要 30G 内存（原申请 %s），已强制调整为 30G。",
+                fmt_mem_mb(orig)
+            )
+        end
+        return
+    end
+
+    if is_val_set(job_desc.min_mem_per_cpu) then
+        local per_cpu = math.floor(job_desc.min_mem_per_cpu)
+        if per_cpu > 0 then
+            local eff_cpus = estimate_node_cpus(job_desc, job_rec)
+            local total_mb = per_cpu * eff_cpus
+            if total_mb < GPU_MIN_MEM_MB then
+                job_desc.min_mem_per_node = GPU_MIN_MEM_MB
+                slurm.log_user(
+                    "spark-booking: 统一内存架构下申请 GPU 的作业至少需要 30G 内存（原 --mem-per-cpu=%s × %d 核 = %s），已强制调整为 --mem=30G。",
+                    fmt_mem_mb(per_cpu),
+                    eff_cpus,
+                    fmt_mem_mb(total_mb)
+                )
+            end
+        end
+        return
+    end
+
+    if type(job_desc.mem_per_tres) == "string" and job_desc.mem_per_tres ~= "" then
+        local parts = {}
+        local changed = false
+        local old_mb_info = nil
+        local new_per_gpu = math.ceil(GPU_MIN_MEM_MB / gpu_cnt)
+        for item in string.gmatch(job_desc.mem_per_tres, "[^,]+") do
+            local trimmed = string.match(item, "^%s*(.-)%s*$")
+            local prefix, num_str = string.match(trimmed, "^([Gg][Rr][Ee][Ss][:/][Gg][Pp][Uu]):(%d+)$")
+            if prefix == nil then
+                prefix, num_str = string.match(trimmed, "^([Gg][Pp][Uu]):(%d+)$")
+            end
+            if prefix ~= nil and num_str ~= nil then
+                local mb = tonumber(num_str) or 0
+                if mb > 0 and (mb * gpu_cnt) < GPU_MIN_MEM_MB then
+                    old_mb_info = mb
+                    table.insert(parts, string.format("%s:%d", prefix, new_per_gpu))
+                    changed = true
+                else
+                    table.insert(parts, trimmed)
+                end
+            else
+                table.insert(parts, trimmed)
+            end
+        end
+        if changed then
+            job_desc.mem_per_tres = table.concat(parts, ",")
+            slurm.log_user(
+                "spark-booking: 统一内存架构下申请 GPU 的作业至少需要 30G 内存（原 --mem-per-gpu=%s × %d），已强制调整为 %s/GPU。",
+                fmt_mem_mb(old_mb_info),
+                gpu_cnt,
+                fmt_mem_mb(new_per_gpu)
+            )
+        end
+    end
 end
 
 function slurm_job_submit(job_desc, part_list, submit_uid)
@@ -69,6 +237,7 @@ function slurm_job_submit(job_desc, part_list, submit_uid)
             rem_min
         )
     end
+    enforce_gpu_min_memory(job_desc, nil, false)
     return slurm.SUCCESS
 end
 
@@ -103,5 +272,6 @@ function slurm_job_modify(job_desc, job_rec, part_list, modify_uid)
             job_desc.admin_comment = ""
         end
     end
+    enforce_gpu_min_memory(job_desc, job_rec, true)
     return slurm.SUCCESS
 end

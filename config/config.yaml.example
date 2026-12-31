@@ -57,6 +57,11 @@ policy:
   initial_admins:
     - "admin1"
     - "admin2"
+  # 账号默认附加用户组（新开账号与变更角色时同步）
+  user_default_groups:
+    - "sparkusers"
+  admin_extra_groups:
+    - "sudo"
 
 slurm:
   # slurmdbd 中用于托管用户的默认账户名（如现有环境使用 lab，请改为 lab）

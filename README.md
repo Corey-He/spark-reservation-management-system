@@ -14,7 +14,7 @@
 
 其它核心规则：
 - **个人磁盘存储空间**：基于 ext4 `usrquota` 强制限制每个用户软限 `285 GB` / 硬限 **`300 GB`**（个人目录 `/home/<user>` 文件存储上限，与整机运行内存无关，可在管理员后台调整）。
-- **隔离普通用户账号**：管理员指定初始账号与密码一键开户，创建私有用户组、无 `sudo`/`docker`、主目录 `/home/<user>` 权限 **`0700`** + 默认 `umask 077`（各用户目录互不可读），并自动同步注册到 `slurmdbd` 记账账户 `users`。
+- **隔离普通用户账号与用户组管理**：管理员指定初始账号与密码一键开户，创建私有用户组、默认加入 `sparkusers` 组（无 `sudo`/`docker`）、主目录 `/home/<user>` 权限 **`0700`** + 默认 `umask 077`（各用户目录互不可读），并自动同步注册到 `slurmdbd` 记账账户 `users`。管理员变更角色时自动同步 `sparkusers`（普通）与 `sudo`（管理员附加组），也可在后台“账号管理 → 用户组”中可视化调整系统附加用户组（内置最后一名 `sudo` 管理员防锁定保护，不影响正在运行的任务）。
 - **48 小时免审批上限 + 14 天预约窗口**：最多仅可预约当前系统时间起未来 **14 天内**的时段（禁止预约过去时间段）；普通用户“进行中剩余 + 未来已预约/待审批 + 本次申请”超过 **48 小时**时，前后端强制进行**两次确认**，确认后标记为 **“待管理员审批”**，管理员在后台批准后生效。
 - **实时动态性能监控、7 天历史曲线与在线资源视图**：后台守护进程在有网页端访问监控时每 **3 秒**采样一次（无人查看时按 **10 秒**采样），并按 **10 秒**粒度持久化写入独立 SQLite 库 `metrics.db`（默认自动保留最近 **7 天**，共约 60,480 点，重启后自动回填最近曲线）；首页右侧提供 3/5/15 分钟实时曲线，管理后台新增 **“历史监控”**（1h/6h/12h/24h/3d/7d 及自定义时间段、峰值虚线、拖拽放大、同步十字线与 CSV 导出）与 **“使用分布”**（按实际占用时间统计用户分布、履约率、每日时间轴与提前结束/闲置回收明细，预约日历亦同步展示实际使用时段）。管理员可实时查看所有在线用户的会话方式（本地桌面 / SSH / JupyterHub）、CPU 与内存占用。
 - **按操作人聚合的审计日志**：管理员审计日志按操作人分组并按最近操作时间倒序排列，点击任意操作人即可弹窗查看该人历史操作明细。
@@ -25,7 +25,7 @@
   3. 收回 `/dev/nvidia*` POSIX ACL 并清理残留 GPU 计算进程（保护本地桌面 `Xorg`/`gnome-shell`）；
   4. 将 `user-<uid>.slice` 立即恢复为未预约默认配额，写入审计日志与通知日志。
   - *连续预约无缝续接*：若同一用户紧邻的下一段已批准预约与当前时段间隔不超过 **5 分钟**（可在配置 `policy.contiguous_gap_minutes` 调整），系统不回收 GPU、Slurm 作业及 cgroup 配额，Slurm 作业时长上限自动对齐整条连续预约链终点（并自动延长此前已被截断的 `sbatch` 作业时长），且不会提前发送误导性的到期清理提醒。
-- **Slurm + `slurmdbd` + MariaDB 完整记账**：无 `InvalidAccount` 错误，作业排队原因清晰显示 `(Resources)`，`sacct` 完整记录历史作业与 `AllocTRES`；Web 首页实时展示当前 Slurm 作业队列。
+- **Slurm + `slurmdbd` + MariaDB 完整记账**：无 `InvalidAccount` 错误，作业排队原因清晰显示 `(Resources)`，`sacct` 完整记录历史作业与 `AllocTRES`；Web 首页实时展示当前 Slurm 作业队列。统一内存架构下，`job_submit.lua` 会自动拦截申请 GPU 但显式申请内存低于 **30G** 的作业，强制调整至 **30G** 并向提交人输出中文提示（纯 CPU 作业、未指定 `--mem` 或 `--mem=0` 不受影响）。
 - **Web 高优先级保护**：不预留死 1C/2G 核心与内存，使用 `systemd` 保护（`CPUWeight=500`、`CPUQuota=100%`、`MemoryLow=256M`、`MemoryMax=1G`、`OOMScoreAdjust=-800`）。
 - **钉钉通知预留接口**：内置 `DingTalkNotifier`（HMAC-SHA256 加签 + Markdown 卡片 + `@指定手机号` + 后台测试按钮），默认关闭并记录全量日志，后续填写配置即可启用。
 - **交互式 SSH 状态提示**：`/etc/profile.d/99-spark-booking-status.sh` 仅在交互式登录 shell 输出状态栏，不污染 `scp`/`sftp`/`rsync`。
@@ -155,7 +155,8 @@ sacct -X --format=JobID,JobName,State,Elapsed,AllocTRES  # 查询历史作业账
 ```bash
 sudo spark-booking-cli status                              # 查看实时状态快照
 sudo spark-booking-cli create-user alice --quota-gb 300    # 新建隔离普通用户账号（自动注册 slurmdbd）
-sudo spark-booking-cli set-admin alice admin               # 提升/取消管理员
+sudo spark-booking-cli set-admin alice admin               # 提升/取消管理员（同步用户组）
+sudo spark-booking-cli sync-groups                         # 仅增量同步所有托管用户的默认用户组
 sudo spark-booking-cli set-quota alice 300                 # 修改磁盘配额
 sudo spark-booking-cli sync                                # 立即唤醒 enforcer 同步状态
 ```

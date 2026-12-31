@@ -26,6 +26,8 @@ const state = {
   mineItems: [],
   mineFilter: "all",
   adminUsers: [],
+  systemGroups: [],
+  groupPolicy: { user_default_groups: ["sparkusers"], admin_extra_groups: ["sudo"] },
   pendingBooking: null,
   pendingConfirmInfo: null,
   unbookedMaxMinutes: 360,
@@ -93,6 +95,8 @@ const AUDIT_ACTION_LABEL = {
   user_self_password_change: "自助修改密码",
   user_disk_quota_update: "调整磁盘上限",
   user_display_name_update: "修改显示昵称",
+  user_groups_update: "调整系统用户组",
+  user_groups_sync: "同步默认用户组",
   user_lock_toggle: "禁用/启用账号",
   booking_activated: "预约自动生效",
   booking_continued: "连续预约无缝续接",
@@ -2287,7 +2291,7 @@ function renderAdminUsers() {
 
   const tb = $("users-tbody");
   if (!items.length) {
-    tb.innerHTML = `<tr><td colspan="7" class="muted">没有匹配的账号</td></tr>`;
+    tb.innerHTML = `<tr><td colspan="8" class="muted">没有匹配的账号</td></tr>`;
     return;
   }
 
@@ -2295,6 +2299,8 @@ function renderAdminUsers() {
   const bookedDesc = fmtQuotaDesc(quotas.booked, "16 核 CPU", "100 GB 内存");
   const adminDesc = fmtQuotaDesc(quotas.admin_unbooked, "2 核 CPU", "4 GB 内存");
   const unbookedDesc = fmtQuotaDesc(quotas.user_unbooked, "1 核 CPU", "1 GB 内存");
+  const userDefaultSet = new Set(state.groupPolicy?.user_default_groups || ["sparkusers"]);
+  const adminExtraSet = new Set(state.groupPolicy?.admin_extra_groups || ["sudo"]);
 
   tb.innerHTML = items.map((u) => {
     const dq = u.disk_usage || {};
@@ -2314,16 +2320,29 @@ function renderAdminUsers() {
     const userCellHtml = hasCustomDisp
       ? `<strong>${esc(u.display_name)}</strong>${disabledBadge}<div class="muted fine-print">系统账号 ${esc(u.username)} · UID ${esc(u.uid)}</div>`
       : `<strong>${esc(u.username)}</strong>${disabledBadge}<div class="muted fine-print">UID ${esc(u.uid)}</div>`;
+    const uGroups = Array.isArray(u.groups) ? u.groups : [];
+    const primaryTitle = u.primary_group ? `主组：${u.primary_group}` : "";
+    const groupsHtml = uGroups.length
+      ? `<div class="group-pill-list" title="${esc(primaryTitle)}">${uGroups.map((gn) => {
+        let cls = "group-pill";
+        if (adminExtraSet.has(gn)) cls += " group-pill-priv";
+        else if (userDefaultSet.has(gn)) cls += " group-pill-base";
+        else if (gn === "docker" || gn === "adm") cls += " group-pill-warn";
+        return `<span class="${cls}">${esc(gn)}</span>`;
+      }).join("")}</div>`
+      : `<span class="muted fine-print" title="${esc(primaryTitle)}">仅主组</span>`;
     return `
       <tr>
         <td>${userCellHtml}</td>
         <td><span class="badge ${esc(u.role)}">${u.role === "admin" ? "管理员" : "普通用户"}</span></td>
+        <td>${groupsHtml}</td>
         <td>${modeTag}<span class="muted">${esc(liveLimit)}</span></td>
         <td>${esc(dq.used_gb ?? 0)} / ${esc(u.disk_quota_gb)} GB</td>
         <td>${esc(u.booked_hours)}h</td>
         <td>${esc(onlineTxt)}</td>
         <td class="ops">
           <button type="button" class="btn ghost xs" data-action="display-name" data-username="${esc(u.username)}" data-display-name="${esc(u.display_name || "")}">昵称</button>
+          <button type="button" class="btn ghost xs" data-action="groups" data-username="${esc(u.username)}">用户组</button>
           <button type="button" class="btn ghost xs" data-action="role" data-username="${esc(u.username)}" data-role="${nextRole}">${nextRole === "admin" ? "设管理员" : "降普通"}</button>
           <button type="button" class="btn ghost xs" data-action="password" data-username="${esc(u.username)}">改密</button>
           <button type="button" class="btn ghost xs" data-action="quota" data-username="${esc(u.username)}" data-quota="${esc(u.disk_quota_gb)}">磁盘</button>
@@ -2377,13 +2396,19 @@ async function openAuditActorModal(actor, label) {
 }
 
 async function loadAdmin() {
-  const [rp, ru, rn, rnc] = await Promise.all([
+  const [rp, ru, rg, rn, rnc] = await Promise.all([
     api("/api/admin/pending"),
     api("/api/admin/users"),
+    api("/api/admin/groups"),
     api("/api/admin/notifications"),
     api("/api/admin/notify-config"),
   ]);
   if (rp.status === 401 || ru.status === 401) return showLogin();
+
+  if (rg.ok) {
+    state.systemGroups = rg.data.groups || [];
+    if (rg.data.policy) state.groupPolicy = rg.data.policy;
+  }
 
   if (rp.ok) {
     const items = rp.data.items || [];
@@ -2494,9 +2519,19 @@ async function rejectRes(id) {
   refreshAll();
 }
 async function toggleRole(username, role) {
-  if (!confirm(`确认将 ${username} ${role === "admin" ? "设为管理员" : "降为普通用户"}？`)) return;
+  const baseGroups = (state.groupPolicy?.user_default_groups || ["sparkusers"]).join(", ");
+  const adminGroups = (state.groupPolicy?.admin_extra_groups || ["sudo"]).join(", ");
+  const tip = role === "admin"
+    ? `确认将 ${username} 设为管理员？\n将自动同步加入 ${baseGroups} 与 ${adminGroups} 组（不影响运行中任务，新登录生效）。`
+    : `确认将 ${username} 降为普通用户？\n将确保在 ${baseGroups} 组并移出 ${adminGroups} 组（不影响运行中任务，新登录生效）。`;
+  if (!confirm(tip)) return;
   const r = await api(`/api/admin/users/${encodeURIComponent(username)}/role`, { method: "POST", body: JSON.stringify({ role }) });
-  toast(r.ok ? "角色已更新" : formatApiError(r.data, "操作失败"));
+  if (r.ok) {
+    const note = r.data.group_note ? `（用户组提示：${r.data.group_note}）` : "";
+    toast(`角色与用户组已更新${note}`);
+  } else {
+    toast(formatApiError(r.data, "操作失败"));
+  }
   refreshAll();
 }
 async function resetPw(username) {
@@ -2548,6 +2583,62 @@ function openEditDisplayNameModal(username, currentDisplayName) {
   $("edn-display").value = disp && disp !== username ? disp : "";
   $("modal-edit-display-name").classList.remove("hidden");
   requestAnimationFrame(() => $("edn-display").focus());
+}
+
+async function openEditUserGroupsModal(username) {
+  const userObj = state.adminUsers.find((u) => u.username === username);
+  if (!userObj) return;
+  const errEl = $("eug-error");
+  if (errEl) errEl.classList.add("hidden");
+  $("eug-username").value = username;
+  $("eug-username-label").textContent = username;
+  $("eug-primary-group").textContent = userObj.primary_group || username;
+  $("eug-role-label").textContent = userObj.role === "admin" ? "管理员" : "普通用户";
+
+  if (!state.systemGroups.length) {
+    const rg = await api("/api/admin/groups");
+    if (rg.ok) {
+      state.systemGroups = rg.data.groups || [];
+      if (rg.data.policy) state.groupPolicy = rg.data.policy;
+    }
+  }
+
+  const curGroups = new Set(Array.isArray(userObj.groups) ? userObj.groups : []);
+  const manageableNames = new Set(state.systemGroups.map((g) => g.name));
+  const listEl = $("eug-groups-list");
+
+  listEl.innerHTML = state.systemGroups.map((g) => {
+    const checked = curGroups.has(g.name) ? " checked" : "";
+    let tagHtml = "";
+    if (g.is_default_user_group) tagHtml = `<span class="group-tag-base">默认</span>`;
+    else if (g.is_default_admin_group) tagHtml = `<span class="group-priv-tag">管理员</span>`;
+    else if (g.high_privilege) tagHtml = `<span class="group-warn-tag">高权限</span>`;
+    return `
+      <label class="group-check-item${g.high_privilege ? " is-high-priv" : ""}">
+        <input type="checkbox" name="group" value="${esc(g.name)}"${checked} />
+        <div class="group-check-body">
+          <div class="group-check-title">
+            <code>${esc(g.name)}</code>
+            ${tagHtml}
+            <span class="group-gid muted">GID ${esc(g.gid)}</span>
+          </div>
+          <div class="group-check-desc">${esc(g.description || "")}</div>
+        </div>
+      </label>
+    `;
+  }).join("") || `<div class="muted fine-print">暂无可管理的用户组</div>`;
+
+  const extraReadonly = [...curGroups].filter((gn) => !manageableNames.has(gn));
+  const extraEl = $("eug-extra-readonly");
+  if (extraReadonly.length) {
+    extraEl.innerHTML = `<span class="muted fine-print">其他保留附加组（不在可编辑列表，保存时保持不变）：</span>${extraReadonly.map((gn) => `<span class="group-pill">${esc(gn)}</span>`).join("")}`;
+    extraEl.classList.remove("hidden");
+  } else {
+    extraEl.classList.add("hidden");
+    extraEl.innerHTML = "";
+  }
+
+  $("modal-edit-user-groups").classList.remove("hidden");
 }
 
 async function submitDisplayNameUpdate(username, displayName) {
@@ -3395,6 +3486,7 @@ $("users-tbody").addEventListener("click", (e) => {
   if (!btn) return;
   const { action, username } = btn.dataset;
   if (action === "display-name") openEditDisplayNameModal(username, btn.dataset.displayName || "");
+  if (action === "groups") openEditUserGroupsModal(username);
   if (action === "role") toggleRole(username, btn.dataset.role);
   if (action === "password") resetPw(username);
   if (action === "quota") editQuota(username, btn.dataset.quota);
@@ -3857,6 +3949,52 @@ $("edit-display-name-form").addEventListener("submit", async (e) => {
   const uname = $("edn-username").value;
   if (!uname) return;
   await submitDisplayNameUpdate(uname, $("edn-display").value.trim());
+});
+
+$("eug-close").addEventListener("click", () => $("modal-edit-user-groups").classList.add("hidden"));
+$("eug-cancel").addEventListener("click", () => $("modal-edit-user-groups").classList.add("hidden"));
+$("eug-apply-role-default").addEventListener("click", () => {
+  const uname = $("eug-username").value;
+  const userObj = state.adminUsers.find((u) => u.username === uname);
+  if (!userObj) return;
+  const defaults = new Set(state.groupPolicy?.user_default_groups || ["sparkusers"]);
+  if (userObj.role === "admin") {
+    for (const g of (state.groupPolicy?.admin_extra_groups || ["sudo"])) defaults.add(g);
+  }
+  document.querySelectorAll("#eug-groups-list input[type='checkbox'][name='group']").forEach((cb) => {
+    cb.checked = defaults.has(cb.value);
+  });
+});
+$("edit-user-groups-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const uname = $("eug-username").value;
+  if (!uname) return;
+  const errEl = $("eug-error");
+  const submitBtn = $("eug-submit");
+  errEl.classList.add("hidden");
+  const selected = [...document.querySelectorAll("#eug-groups-list input[type='checkbox'][name='group']:checked")].map((cb) => cb.value);
+  if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = "保存中…"; }
+  try {
+    const r = await api(`/api/admin/users/${encodeURIComponent(uname)}/groups`, {
+      method: "POST",
+      body: JSON.stringify({ groups: selected }),
+    });
+    if (r.ok) {
+      $("modal-edit-user-groups").classList.add("hidden");
+      const added = r.data.added || [];
+      const removed = r.data.removed || [];
+      const changes = [];
+      if (added.length) changes.push(`加入 ${added.join(", ")}`);
+      if (removed.length) changes.push(`移出 ${removed.join(", ")}`);
+      toast(changes.length ? `已更新 ${uname} 用户组：${changes.join("，")}（新登录后生效）` : `${uname} 用户组无变化`);
+      loadAdmin();
+    } else {
+      errEl.textContent = formatApiError(r.data, "保存用户组失败");
+      errEl.classList.remove("hidden");
+    }
+  } finally {
+    if (submitBtn) { submitBtn.disabled = false; submitBtn.textContent = "保存用户组"; }
+  }
 });
 
 $("btn-test-dingtalk").addEventListener("click", async () => {

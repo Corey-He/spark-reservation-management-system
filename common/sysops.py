@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from common.config import (
     get_enforcer_pid_path,
+    get_group_policy,
     get_slurm_default_account,
     get_slurm_state_path,
     load_config,
@@ -23,8 +24,48 @@ from common.config import (
 from common.db import EXCLUDED_SYSTEM_USERS, NON_LOGIN_SHELL_NAMES
 
 USERNAME_RE = re.compile(r"^[a-z][a-z0-9_-]{1,30}$")
+GROUPNAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 FUSER_PID_RE = re.compile(r"^(\d+)[A-Za-z]*$")
 PAM_NEW_AUTHTOK_REQD = 12
+
+STANDARD_MANAGEABLE_GROUPS = (
+    "sparkusers",
+    "sudo",
+    "docker",
+    "adm",
+    "users",
+    "video",
+    "render",
+    "plugdev",
+    "dialout",
+    "audio",
+    "dip",
+    "lpadmin",
+    "netdev",
+)
+HIGH_PRIVILEGE_GROUPS = {"sudo", "docker", "adm"}
+FORBIDDEN_GROUPS = {
+    "root", "daemon", "bin", "sys", "sync", "games", "man", "lp", "mail",
+    "news", "uucp", "proxy", "www-data", "backup", "list", "irc", "shadow",
+    "utmp", "sasl", "disk", "kmem", "tty", "klog", "crontab", "syslog",
+    "messagebus", "ssl-cert", "slurm", "munge", "mysql", "gdm", "nogroup",
+    "ssh", "_ssh", "staff",
+}
+GROUP_DESCRIPTIONS_CN = {
+    "sparkusers": "普通用户基础组",
+    "sudo": "系统管理员权限（可执行 sudo）",
+    "docker": "Docker 权限（等同 root 风险）",
+    "adm": "系统日志读取权限",
+    "users": "Linux 通用用户组",
+    "video": "视频设备访问",
+    "render": "渲染节点访问",
+    "plugdev": "可移动设备访问",
+    "dialout": "串口设备访问",
+    "audio": "音频设备访问",
+    "dip": "拨号/网络接口管理",
+    "lpadmin": "打印管理",
+    "netdev": "网络设备管理",
+}
 
 GPU_ALL_DEVS = [
     "/dev/nvidia0",
@@ -449,6 +490,7 @@ def create_linux_user(
     force_change_pw: bool = False,
     slurm_default_account: Optional[str] = None,
     provision_conda: bool = True,
+    extra_groups: Optional[List[str]] = None,
 ) -> Tuple[bool, str, Optional[int]]:
     if not validate_username(username):
         return False, "用户名格式无效（需以小写字母开头，仅含小写字母/数字/_/-，长度2-31）", None
@@ -479,8 +521,22 @@ def create_linux_user(
     if force_change_pw:
         _run(["/usr/bin/chage", "-d", "0", username])
 
-    ok_q, msg_q = set_disk_quota(username, disk_quota_gb, disk_soft_ratio, mount)
     notes: List[str] = []
+    groups_to_add = (
+        list(extra_groups)
+        if extra_groups is not None
+        else list(get_group_policy(load_config())["user_default_groups"])
+    )
+    if groups_to_add:
+        ok_g, msg_g, _ = add_user_to_groups(
+            username,
+            groups_to_add,
+            create_missing_whitelist=set(groups_to_add),
+        )
+        if not ok_g:
+            notes.append(f"默认用户组设置警告: {msg_g}")
+
+    ok_q, msg_q = set_disk_quota(username, disk_quota_gb, disk_soft_ratio, mount)
     if not ok_q:
         notes.append(f"磁盘配额设置警告: {msg_q}")
 
@@ -578,6 +634,333 @@ def is_user_in_group(username: str, groupname: str) -> bool:
         return username in g.gr_mem
     except KeyError:
         return False
+
+
+def validate_groupname(groupname: str) -> bool:
+    return bool(GROUPNAME_RE.match(groupname or ""))
+
+
+def _is_forbidden_group(groupname: str) -> bool:
+    name = (groupname or "").strip()
+    return (not name) or (name in FORBIDDEN_GROUPS) or name.startswith("systemd-")
+
+
+def _group_sort_key(group_name: str, user_defaults: Set[str], admin_extras: Set[str]) -> Tuple[int, str]:
+    if group_name in user_defaults:
+        return (0, group_name)
+    if group_name in admin_extras:
+        return (1, group_name)
+    return (2, group_name)
+
+
+def ensure_group_exists(groupname: str) -> Tuple[bool, str]:
+    name = (groupname or "").strip()
+    if not validate_groupname(name) or _is_forbidden_group(name):
+        return False, f"非法或受保护的用户组: {name}"
+    try:
+        grp.getgrnam(name)
+        return True, "exists"
+    except KeyError:
+        pass
+    res = _run(["/usr/sbin/groupadd", "-f", name])
+    if res.returncode != 0:
+        return False, res.stderr.strip() or res.stdout.strip() or f"创建用户组 {name} 失败"
+    return True, "created"
+
+
+def get_all_users_groups(usernames: List[str], cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Dict[str, Any]]:
+    """Return {username: {'primary_group': str, 'supplementary_groups': [str, ...]}} in a single /etc/group pass."""
+    if not usernames:
+        return {}
+    pol = get_group_policy(cfg or load_config())
+    user_defaults = set(pol["user_default_groups"])
+    admin_extras = set(pol["admin_extra_groups"])
+
+    all_groups = grp.getgrall()
+    gid_to_name = {g.gr_gid: g.gr_name for g in all_groups}
+    member_map: Dict[str, Set[str]] = {u: set() for u in usernames}
+    target_set = set(usernames)
+    for g in all_groups:
+        for m in g.gr_mem:
+            if m in target_set:
+                member_map[m].add(g.gr_name)
+
+    out: Dict[str, Dict[str, Any]] = {}
+    for uname in usernames:
+        primary_name = ""
+        try:
+            entry = pwd.getpwnam(uname)
+            primary_name = gid_to_name.get(entry.pw_gid, str(entry.pw_gid))
+        except KeyError:
+            primary_name = ""
+        supp = sorted(
+            [gname for gname in member_map.get(uname, set()) if gname != primary_name],
+            key=lambda gn: _group_sort_key(gn, user_defaults, admin_extras),
+        )
+        out[uname] = {
+            "primary_group": primary_name,
+            "supplementary_groups": supp,
+        }
+    return out
+
+
+def get_user_groups(username: str, cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    return get_all_users_groups([username], cfg=cfg).get(
+        username,
+        {"primary_group": "", "supplementary_groups": []},
+    )
+
+
+def list_manageable_system_groups(cfg: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+    """List live /etc/group entries safe for admin assignment, excluding forbidden & private user groups."""
+    pol = get_group_policy(cfg or load_config())
+    user_defaults = set(pol["user_default_groups"])
+    admin_extras = set(pol["admin_extra_groups"])
+    role_groups = user_defaults | admin_extras
+    standard_set = set(STANDARD_MANAGEABLE_GROUPS)
+
+    human_primary_map: Dict[str, int] = {}
+    for entry in pwd.getpwall():
+        if 1000 <= entry.pw_uid < 60000 and entry.pw_name not in EXCLUDED_SYSTEM_USERS:
+            human_primary_map[entry.pw_name] = entry.pw_gid
+
+    items: List[Dict[str, Any]] = []
+    for g in grp.getgrall():
+        name = g.gr_name
+        if _is_forbidden_group(name):
+            continue
+        if (
+            name not in role_groups
+            and name in human_primary_map
+            and human_primary_map[name] == g.gr_gid
+        ):
+            continue
+        is_custom = 1000 <= g.gr_gid < 60000
+        if name not in role_groups and name not in standard_set and not is_custom:
+            continue
+
+        if name in role_groups:
+            category = "role"
+        elif is_custom:
+            category = "custom"
+        else:
+            category = "system"
+
+        items.append({
+            "name": name,
+            "gid": int(g.gr_gid),
+            "members": sorted(set(g.gr_mem or [])),
+            "category": category,
+            "high_privilege": name in HIGH_PRIVILEGE_GROUPS,
+            "description": GROUP_DESCRIPTIONS_CN.get(name, "自定义课题组用户组" if is_custom else "系统用户组"),
+            "is_default_user_group": name in user_defaults,
+            "is_default_admin_group": name in admin_extras,
+        })
+
+    def _sort_item(it: Dict[str, Any]) -> Tuple[int, str]:
+        if it["is_default_user_group"]:
+            return (0, it["name"])
+        if it["is_default_admin_group"]:
+            return (1, it["name"])
+        if it["category"] == "custom":
+            return (2, it["name"])
+        return (3, it["name"])
+
+    items.sort(key=_sort_item)
+    return items
+
+
+def add_user_to_groups(
+    username: str,
+    groups: List[str],
+    create_missing_whitelist: Optional[Set[str]] = None,
+) -> Tuple[bool, str, List[str]]:
+    ok, msg, entry = _validate_managed_human_user(username)
+    if not ok or entry is None:
+        return False, msg, []
+
+    primary_name = ""
+    try:
+        primary_name = grp.getgrgid(entry.pw_gid).gr_name
+    except KeyError:
+        primary_name = ""
+
+    whitelist = set(create_missing_whitelist or set())
+    to_add: List[str] = []
+    seen: Set[str] = set()
+    errors: List[str] = []
+
+    for raw in groups:
+        gname = str(raw or "").strip()
+        if not gname or gname in seen or gname == primary_name:
+            continue
+        if not validate_groupname(gname) or _is_forbidden_group(gname):
+            continue
+        seen.add(gname)
+        try:
+            g = grp.getgrnam(gname)
+            if username not in g.gr_mem:
+                to_add.append(gname)
+        except KeyError:
+            if gname in whitelist:
+                ok_c, msg_c = ensure_group_exists(gname)
+                if ok_c:
+                    to_add.append(gname)
+                else:
+                    errors.append(msg_c)
+            else:
+                errors.append(f"用户组不存在: {gname}")
+
+    added: List[str] = []
+    if to_add:
+        res = _run(["/usr/sbin/usermod", "-aG", ",".join(to_add), username])
+        if res.returncode != 0:
+            errors.append(res.stderr.strip() or res.stdout.strip() or f"usermod -aG 失败: {to_add}")
+        else:
+            added = list(to_add)
+
+    if errors:
+        return False, "; ".join(errors), added
+    return True, "ok", added
+
+
+def remove_user_from_groups(username: str, groups: List[str]) -> Tuple[bool, str, List[str]]:
+    ok, msg, entry = _validate_managed_human_user(username)
+    if not ok or entry is None:
+        return False, msg, []
+
+    primary_name = ""
+    try:
+        primary_name = grp.getgrgid(entry.pw_gid).gr_name
+    except KeyError:
+        primary_name = ""
+
+    removed: List[str] = []
+    errors: List[str] = []
+    seen: Set[str] = set()
+    for raw in groups:
+        gname = str(raw or "").strip()
+        if not gname or gname in seen or gname == primary_name:
+            continue
+        if not validate_groupname(gname) or _is_forbidden_group(gname):
+            continue
+        seen.add(gname)
+        try:
+            g = grp.getgrnam(gname)
+        except KeyError:
+            continue
+        if username not in g.gr_mem:
+            continue
+        res = _run(["/usr/bin/gpasswd", "-d", username, gname])
+        if res.returncode != 0:
+            errors.append(res.stderr.strip() or res.stdout.strip() or f"移出用户组 {gname} 失败")
+        else:
+            removed.append(gname)
+
+    if errors:
+        return False, "; ".join(errors), removed
+    return True, "ok", removed
+
+
+def set_user_supplementary_groups(
+    username: str,
+    target_groups: List[str],
+    allowed_groups: Set[str],
+) -> Tuple[bool, str, Dict[str, Any]]:
+    ok, msg, entry = _validate_managed_human_user(username)
+    if not ok or entry is None:
+        return False, msg, {"added": [], "removed": [], "before": [], "after": []}
+
+    cur_info = get_user_groups(username)
+    primary_name = cur_info["primary_group"]
+    cur_supp = set(cur_info["supplementary_groups"])
+
+    target_set: Set[str] = set()
+    disallowed: List[str] = []
+    for raw in target_groups:
+        gname = str(raw or "").strip()
+        if not gname or gname == primary_name:
+            continue
+        if gname not in allowed_groups or not validate_groupname(gname) or _is_forbidden_group(gname):
+            disallowed.append(gname)
+            continue
+        target_set.add(gname)
+
+    if disallowed:
+        return (
+            False,
+            f"禁止调整以下用户组：{', '.join(sorted(set(disallowed)))}",
+            {"added": [], "removed": [], "before": sorted(cur_supp), "after": sorted(cur_supp)},
+        )
+
+    to_add = sorted(target_set - cur_supp)
+    to_remove = sorted((cur_supp & allowed_groups) - target_set)
+
+    added: List[str] = []
+    removed: List[str] = []
+    errors: List[str] = []
+    if to_add:
+        ok_a, msg_a, added = add_user_to_groups(username, to_add)
+        if not ok_a:
+            errors.append(msg_a)
+    if to_remove:
+        ok_r, msg_r, removed = remove_user_from_groups(username, to_remove)
+        if not ok_r:
+            errors.append(msg_r)
+
+    after_set = (cur_supp - set(removed)) | set(added)
+    diff = {
+        "added": added,
+        "removed": removed,
+        "before": sorted(cur_supp),
+        "after": sorted(after_set),
+    }
+    if errors:
+        return False, "; ".join(errors), diff
+    return True, "ok", diff
+
+
+def sync_user_role_groups(
+    username: str,
+    is_admin: bool,
+    cfg: Optional[Dict[str, Any]] = None,
+    remove_admin_extras_for_user: bool = True,
+) -> Tuple[bool, str, Dict[str, List[str]]]:
+    pol = get_group_policy(cfg or load_config())
+    user_defaults = list(pol["user_default_groups"])
+    admin_extras = list(pol["admin_extra_groups"])
+    errors: List[str] = []
+    added: List[str] = []
+    removed: List[str] = []
+
+    if is_admin:
+        want_add = list(dict.fromkeys(user_defaults + admin_extras))
+        ok_a, msg_a, added = add_user_to_groups(
+            username,
+            want_add,
+            create_missing_whitelist=set(user_defaults),
+        )
+        if not ok_a:
+            errors.append(msg_a)
+    else:
+        ok_a, msg_a, added = add_user_to_groups(
+            username,
+            user_defaults,
+            create_missing_whitelist=set(user_defaults),
+        )
+        if not ok_a:
+            errors.append(msg_a)
+        if remove_admin_extras_for_user:
+            extras_to_remove = [g for g in admin_extras if g not in user_defaults]
+            if extras_to_remove:
+                ok_r, msg_r, removed = remove_user_from_groups(username, extras_to_remove)
+                if not ok_r:
+                    errors.append(msg_r)
+
+    diff = {"added": added, "removed": removed}
+    if errors:
+        return False, "; ".join(errors), diff
+    return True, "ok", diff
 
 
 def apply_slice_limits(uid: int, quota_cfg: Dict[str, Any]) -> Tuple[bool, str]:

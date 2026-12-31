@@ -1,3 +1,5 @@
+import ctypes
+import grp
 import http.client
 import json
 import os
@@ -36,6 +38,10 @@ def _make_pw(name, uid, gid=None, home=None, shell="/bin/bash"):
     if home is None:
         home = f"/home/{name}"
     return pwd.struct_passwd((name, "x", uid, gid, "", home, shell))
+
+
+def _make_gr(name, gid, mem=()):
+    return grp.struct_group((name, "x", gid, list(mem)))
 
 
 class IsolatedEnvMixin:
@@ -1804,6 +1810,8 @@ class TestWebAPI(IsolatedEnvMixin, unittest.TestCase):
         self.assertIn("dt-picker-popover", raw_html)
         self.assertIn("dt-picker-confirm", raw_html)
         self.assertIn("modal-edit-display-name", raw_html)
+        self.assertIn("modal-edit-user-groups", raw_html)
+        self.assertIn("sparkusers", raw_html)
         self.assertNotIn('type="datetime-local"', raw_html)
         idx_pw = raw_html.index('id="btn-self-password"')
         idx_doc = raw_html.index('id="btn-doc-download"')
@@ -2532,6 +2540,323 @@ class TestWebAPI(IsolatedEnvMixin, unittest.TestCase):
         with db_mod.db_session() as conn:
             actions = [r["action"] for r in conn.execute("SELECT action FROM audit_logs WHERE action LIKE 'manual_%' ORDER BY id ASC").fetchall()]
         self.assertEqual(actions, ["manual_upload", "manual_update", "manual_delete"])
+
+    def test_admin_groups_api_role_sync_and_anti_lockout(self):
+        alice_cookie = self._login("alice")
+        admin_cookie = self._login("admin1")
+
+        fake_groups = [
+            _make_gr("root", 0, []),
+            _make_gr("sudo", 27, ["admin1"]),
+            _make_gr("adm", 4, ["admin1"]),
+            _make_gr("docker", 988, []),
+            _make_gr("video", 44, []),
+            _make_gr("admin1", 1000, []),
+            _make_gr("alice", 1001, []),
+            _make_gr("bob", 1002, []),
+            _make_gr("sparkusers", 1010, ["alice"]),
+            _make_gr("labdata", 1100, ["alice"]),
+            _make_gr("legacy_extra", 950, ["alice"]),
+        ]
+        gr_map = {g.gr_name: g for g in fake_groups}
+        gr_gid_map = {g.gr_gid: g for g in fake_groups}
+        cmds = []
+
+        def fake_run(cmd, **kwargs):
+            cmds.append(cmd)
+            if cmd[0] == "/usr/sbin/usermod" and cmd[1] == "-aG":
+                uname = cmd[3]
+                for gn in cmd[2].split(","):
+                    if gn in gr_map and uname not in gr_map[gn].gr_mem:
+                        gr_map[gn].gr_mem.append(uname)
+            elif cmd[0] == "/usr/bin/gpasswd" and cmd[1] == "-d":
+                uname, gn = cmd[2], cmd[3]
+                if gn in gr_map and uname in gr_map[gn].gr_mem:
+                    gr_map[gn].gr_mem.remove(uname)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch("grp.getgrall", side_effect=lambda: list(fake_groups)), \
+             mock.patch("grp.getgrnam", side_effect=lambda n: gr_map[n]), \
+             mock.patch("grp.getgrgid", side_effect=lambda gid: gr_gid_map[gid]), \
+             mock.patch.object(sysops_mod, "_run", side_effect=fake_run), \
+             mock.patch.object(self.app_main, "get_all_disk_quotas", return_value={}), \
+             mock.patch.object(self.app_main, "get_slice_statuses_batch", return_value={}), \
+             mock.patch.object(self.app_main, "ensure_slurm_account_user", return_value=(True, "ok")), \
+             mock.patch.object(self.app_main, "trigger_enforcer_sync", return_value=True):
+            # Non-admin blocked
+            st, _, _ = self._req("GET", "/api/admin/groups", cookie=alice_cookie)
+            self.assertEqual(st, 403)
+            st, _, _ = self._req("POST", "/api/admin/users/alice/groups", {"groups": ["sparkusers"]}, alice_cookie)
+            self.assertEqual(st, 403)
+
+            # Admin lists manageable groups (excludes root & private user groups & gid 950 non-standard)
+            st, gl, _ = self._req("GET", "/api/admin/groups", cookie=admin_cookie)
+            self.assertEqual(st, 200)
+            gnames = {g["name"] for g in gl["groups"]}
+            self.assertIn("sparkusers", gnames)
+            self.assertIn("sudo", gnames)
+            self.assertIn("labdata", gnames)
+            self.assertNotIn("root", gnames)
+            self.assertNotIn("alice", gnames)
+            self.assertNotIn("legacy_extra", gnames)
+
+            # Admin users list includes group info
+            st, ul, _ = self._req("GET", "/api/admin/users", cookie=admin_cookie)
+            self.assertEqual(st, 200)
+            alice_u = next(u for u in ul["items"] if u["username"] == "alice")
+            self.assertEqual(alice_u["primary_group"], "alice")
+            self.assertIn("sparkusers", alice_u["groups"])
+            self.assertIn("legacy_extra", alice_u["groups"])
+
+            # Forbidden group rejected
+            st, _, _ = self._req("POST", "/api/admin/users/alice/groups", {"groups": ["sparkusers", "root"]}, admin_cookie)
+            self.assertEqual(st, 400)
+
+            # Anti-lockout: cannot remove sudo from the only active sudo admin
+            st, d_lock, _ = self._req("POST", "/api/admin/users/admin1/groups", {"groups": ["adm"]}, admin_cookie)
+            self.assertEqual(st, 400)
+            self.assertIn("sudo", d_lock["detail"])
+
+            # Update alice groups: add video, remove labdata, keep legacy_extra untouched
+            st, upd, _ = self._req(
+                "POST",
+                "/api/admin/users/alice/groups",
+                {"groups": ["sparkusers", "video"]},
+                admin_cookie,
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(upd["added"], ["video"])
+            self.assertEqual(upd["removed"], ["labdata"])
+            self.assertIn("sparkusers", upd["groups"])
+            self.assertIn("video", upd["groups"])
+            self.assertIn("legacy_extra", upd["groups"])
+            self.assertNotIn("labdata", upd["groups"])
+
+            # Promoting bob to admin adds sparkusers + sudo
+            st, pr, _ = self._req("POST", "/api/admin/users/bob/role", {"role": "admin"}, admin_cookie)
+            self.assertEqual(st, 200)
+            self.assertIn("sparkusers", pr["groups"])
+            self.assertIn("sudo", pr["groups"])
+
+            # Now admin1 can have sudo removed since bob is also an active sudo admin
+            st, _, _ = self._req("POST", "/api/admin/users/admin1/groups", {"groups": ["adm"]}, admin_cookie)
+            self.assertEqual(st, 200)
+
+            # Demoting bob back to user removes sudo, keeps sparkusers
+            st, dm, _ = self._req("POST", "/api/admin/users/bob/role", {"role": "user"}, admin_cookie)
+            self.assertEqual(st, 200)
+            self.assertIn("sparkusers", dm["groups"])
+            self.assertNotIn("sudo", dm["groups"])
+
+            # Verify audit records exist
+            with db_mod.db_session() as conn:
+                acts = [r["action"] for r in conn.execute("SELECT action FROM audit_logs WHERE action='user_groups_update'").fetchall()]
+            self.assertEqual(len(acts), 2)
+
+
+class TestGroupSysopsAndSlurmLua(IsolatedEnvMixin, unittest.TestCase):
+    def setUp(self):
+        self._setup_isolated_env()
+
+    def tearDown(self):
+        self._teardown_isolated_env()
+
+    def test_group_policy_defaults_and_create_user_adds_sparkusers(self):
+        c = cfg_mod.load_config(force_reload=True)
+        self.assertEqual(
+            cfg_mod.get_group_policy(c),
+            {"user_default_groups": ["sparkusers"], "admin_extra_groups": ["sudo"]},
+        )
+
+        fake_home = self.tmp / "homes" / "newgrp"
+        self.fake_users.append(_make_pw("newgrp", 1040, home=str(fake_home)))
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        def fake_getgrnam(name):
+            if name == "sparkusers":
+                return _make_gr("sparkusers", 1010, [])
+            raise KeyError(name)
+
+        with mock.patch.object(sysops_mod, "user_exists", return_value=False), \
+             mock.patch("grp.getgrnam", side_effect=fake_getgrnam), \
+             mock.patch("grp.getgrgid", return_value=_make_gr("newgrp", 1040, [])), \
+             mock.patch.object(sysops_mod, "_run", side_effect=fake_run), \
+             mock.patch.object(sysops_mod, "set_disk_quota", return_value=(True, "ok")), \
+             mock.patch.object(sysops_mod, "ensure_slurm_account_user", return_value=(True, "ok")), \
+             mock.patch.object(sysops_mod.os, "chown"), \
+             mock.patch.object(sysops_mod.os, "chmod"):
+            ok, msg, uid = sysops_mod.create_linux_user("newgrp", "initpass1", provision_conda=False)
+        self.assertTrue(ok, msg)
+        self.assertEqual(uid, 1040)
+        self.assertIn(["/usr/sbin/usermod", "-aG", "sparkusers", "newgrp"], calls)
+
+    def test_create_user_creates_missing_sparkusers_via_whitelist(self):
+        fake_home = self.tmp / "homes" / "newgrp2"
+        self.fake_users.append(_make_pw("newgrp2", 1041, home=str(fake_home)))
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch.object(sysops_mod, "user_exists", return_value=False), \
+             mock.patch("grp.getgrnam", side_effect=KeyError("missing")), \
+             mock.patch("grp.getgrgid", return_value=_make_gr("newgrp2", 1041, [])), \
+             mock.patch.object(sysops_mod, "_run", side_effect=fake_run), \
+             mock.patch.object(sysops_mod, "set_disk_quota", return_value=(True, "ok")), \
+             mock.patch.object(sysops_mod, "ensure_slurm_account_user", return_value=(True, "ok")), \
+             mock.patch.object(sysops_mod.os, "chown"), \
+             mock.patch.object(sysops_mod.os, "chmod"):
+            ok, msg, _ = sysops_mod.create_linux_user("newgrp2", "initpass1", provision_conda=False)
+        self.assertTrue(ok, msg)
+        self.assertIn(["/usr/sbin/groupadd", "-f", "sparkusers"], calls)
+        self.assertIn(["/usr/sbin/usermod", "-aG", "sparkusers", "newgrp2"], calls)
+
+    def test_job_submit_lua_gpu_min_memory_static_and_runtime(self):
+        lua_path = REPO_ROOT / "config" / "slurm" / "job_submit.lua"
+        lua_src = lua_path.read_text(encoding="utf-8")
+        self.assertIn("local GPU_MIN_MEM_MB = 30720", lua_src)
+        self.assertIn("enforce_gpu_min_memory", lua_src)
+
+        try:
+            lib = ctypes.CDLL("liblua5.1.so.0")
+        except OSError:
+            self.skipTest("liblua5.1.so.0 not installed in this environment")
+
+        # Configure Lua 5.1 C API prototypes
+        lib.luaL_newstate.restype = ctypes.c_void_p
+        lib.luaL_openlibs.argtypes = [ctypes.c_void_p]
+        lib.luaL_loadstring.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        lib.luaL_loadstring.restype = ctypes.c_int
+        lib.lua_pcall.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        lib.lua_pcall.restype = ctypes.c_int
+        lib.lua_tolstring.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_size_t)]
+        lib.lua_tolstring.restype = ctypes.c_char_p
+        lib.lua_close.argtypes = [ctypes.c_void_p]
+
+        state_file = self.tmp / "slurm_active.env"
+        now = int(time.time())
+        state_file.write_text(
+            f"ACTIVE_UID=1003\nACTIVE_USER=alice\nACTIVE_END_TS={now + 7200}\nWEB_URL=http://127.0.0.1:8080\n",
+            encoding="utf-8",
+        )
+        patched_lua = lua_src.replace(
+            'local STATE_FILE = "/run/spark-booking/slurm_active.env"',
+            f'local STATE_FILE = "{state_file.as_posix()}"',
+        )
+
+        harness = r"""
+local logs = {}
+slurm = {
+    SUCCESS = 0,
+    ESLURM_ACCESS_DENIED = 2001,
+    NO_VAL = 4294967294,
+    NO_VAL64 = 18446744073709551614,
+    INFINITE = 4294967295,
+    log_user = function(fmt, ...)
+        table.insert(logs, string.format(fmt, ...))
+    end,
+}
+
+""" + patched_lua + r"""
+
+local function run_submit(desc)
+    logs = {}
+    local rc = slurm_job_submit(desc, {}, 1003)
+    return rc, table.concat(logs, " | ")
+end
+
+local function run_modify(desc, rec)
+    logs = {}
+    local rc = slurm_job_modify(desc, rec, {}, 1003)
+    return rc, table.concat(logs, " | ")
+end
+
+-- 1. CPU-only 1G untouched
+local d1 = { min_mem_per_node = 1024, time_limit = 30 }
+local rc1, msg1 = run_submit(d1)
+assert(rc1 == 0 and d1.min_mem_per_node == 1024 and msg1 == "", "case 1 failed")
+
+-- 2. GPU --mem=1G -> 30720 + notice
+local d2 = { tres_per_node = "gres/gpu:gb10:1", min_mem_per_node = 1024, time_limit = 30 }
+local rc2, msg2 = run_submit(d2)
+assert(rc2 == 0 and d2.min_mem_per_node == 30720 and string.find(msg2, "30G"), "case 2 failed: " .. tostring(msg2))
+
+-- 3. GPU --mem=6G -> 30720 + notice
+local d3 = { tres_per_node = "gres/gpu:gb10:1", min_mem_per_node = 6144, time_limit = 30 }
+local rc3, msg3 = run_submit(d3)
+assert(rc3 == 0 and d3.min_mem_per_node == 30720 and string.find(msg3, "6G"), "case 3 failed: " .. tostring(msg3))
+
+-- 4. GPU --mem=40G untouched
+local d4 = { tres_per_node = "gres/gpu:gb10:1", min_mem_per_node = 40960, time_limit = 30 }
+local rc4, msg4 = run_submit(d4)
+assert(rc4 == 0 and d4.min_mem_per_node == 40960 and msg4 == "", "case 4 failed")
+
+-- 5. GPU --mem=0 (all memory) untouched
+local d5 = { tres_per_node = "gres/gpu:gb10:1", min_mem_per_node = 0, time_limit = 30 }
+local rc5, msg5 = run_submit(d5)
+assert(rc5 == 0 and d5.min_mem_per_node == 0 and msg5 == "", "case 5 failed")
+
+-- 6. GPU unset --mem untouched (DefMemPerNode=UNLIMITED allocates 100G)
+local d6 = { tres_per_node = "gres/gpu:gb10:1", time_limit = 30 }
+local rc6, msg6 = run_submit(d6)
+assert(rc6 == 0 and d6.min_mem_per_node == nil and msg6 == "", "case 6 failed")
+
+-- 7. GPU --mem-per-cpu=1G x 2 CPUs -> min_mem_per_node=30720 + notice
+local d7 = { tres_per_node = "gpu:1", min_mem_per_cpu = 1024, min_cpus = 2, time_limit = 30 }
+local rc7, msg7 = run_submit(d7)
+assert(rc7 == 0 and d7.min_mem_per_node == 30720 and string.find(msg7, "30G"), "case 7 failed: " .. tostring(msg7))
+
+-- 8. GPU --mem-per-cpu=8G x 4 CPUs = 32G untouched
+local d8 = { tres_per_node = "gpu:1", min_mem_per_cpu = 8192, min_cpus = 4, time_limit = 30 }
+local rc8, msg8 = run_submit(d8)
+assert(rc8 == 0 and d8.min_mem_per_node == nil and d8.min_mem_per_cpu == 8192 and msg8 == "", "case 8 failed")
+
+-- 9. GPU --mem-per-gpu=2G -> gres:gpu:30720 + notice
+local d9 = { tres_per_job = "gres/gpu:1", mem_per_tres = "gres:gpu:2048", time_limit = 30 }
+local rc9, msg9 = run_submit(d9)
+assert(rc9 == 0 and d9.mem_per_tres == "gres:gpu:30720" and string.find(msg9, "30G"), "case 9 failed: " .. tostring(d9.mem_per_tres))
+
+-- 10. Explicit gpu:0 is NOT a GPU job
+local d10 = { tres_per_node = "gres/gpu:0", min_mem_per_node = 1024, time_limit = 30 }
+local rc10, msg10 = run_submit(d10)
+assert(rc10 == 0 and d10.min_mem_per_node == 1024 and msg10 == "", "case 10 failed")
+
+-- 11. Modify existing GPU job down to 1G -> forced back to 30G
+local d11 = { min_mem_per_node = 1024 }
+local rec11 = { tres_req_str = "cpu=2,mem=40G,gres/gpu:gb10=1", min_cpus = 2 }
+local rc11, msg11 = run_modify(d11, rec11)
+assert(rc11 == 0 and d11.min_mem_per_node == 30720 and string.find(msg11, "30G"), "case 11 failed: " .. tostring(msg11))
+
+-- 12. Modify GPU job down to --mem-per-cpu=1G with no min_cpus on job_desc -> uses rec12.min_cpus
+local d12 = { min_mem_per_cpu = 1024 }
+local rec12 = { tres_req_str = "cpu=4,mem=40G,gres/gpu:gb10=1", min_cpus = 4 }
+local rc12, msg12 = run_modify(d12, rec12)
+assert(rc12 == 0 and d12.min_mem_per_node == 30720 and string.find(msg12, "4 核"), "case 12 failed: " .. tostring(msg12))
+
+-- 13. Unbooked user still denied
+local rc13, _ = slurm_job_submit({ tres_per_node = "gpu:1", min_mem_per_node = 1024 }, {}, 1004)
+assert(rc13 == 2001, "case 13 failed")
+"""
+
+        L = lib.luaL_newstate()
+        self.assertTrue(L)
+        try:
+            lib.luaL_openlibs(L)
+            load_rc = lib.luaL_loadstring(L, harness.encode("utf-8"))
+            if load_rc != 0:
+                err = lib.lua_tolstring(L, -1, None)
+                self.fail(f"Lua compile error: {err.decode('utf-8', errors='replace') if err else load_rc}")
+            call_rc = lib.lua_pcall(L, 0, 0, 0)
+            if call_rc != 0:
+                err = lib.lua_tolstring(L, -1, None)
+                self.fail(f"Lua runtime assertion failed: {err.decode('utf-8', errors='replace') if err else call_rc}")
+        finally:
+            lib.lua_close(L)
 
 
 if __name__ == "__main__":

@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field
 
 from common.config import (
     get_contiguous_gap_seconds,
+    get_group_policy,
     get_manual_dir,
     get_metrics_json_path,
     get_metrics_touch_path,
@@ -59,16 +60,21 @@ from common.sysops import (
     ensure_slurm_account_user,
     get_all_disk_quotas,
     get_all_user_slice_usage,
+    get_all_users_groups,
     get_slice_status,
     get_slice_statuses_batch,
     get_slurm_queue,
     get_system_stats,
+    get_user_groups,
     is_password_expired,
+    list_manageable_system_groups,
     pam_authenticate_user,
     provision_user_conda,
     set_disk_quota,
     set_user_locked,
     set_user_password,
+    set_user_supplementary_groups,
+    sync_user_role_groups,
     trigger_enforcer_sync,
     user_exists,
     validate_username,
@@ -530,6 +536,10 @@ class LockReq(BaseModel):
 
 class DisplayNameReq(BaseModel):
     display_name: str = ""
+
+
+class UserGroupsReq(BaseModel):
+    groups: List[str] = Field(default_factory=list)
 
 
 # ---------- Routes ----------
@@ -1124,18 +1134,31 @@ def admin_list_users(admin: Dict[str, Any] = Depends(require_admin)):
             for u in users
         }
     slices_map = get_slice_statuses_batch([int(u["uid"]) for u in users])
+    groups_map = get_all_users_groups([u["username"] for u in users], cfg=c)
     result = []
     for u in users:
         uname = u["username"]
         dq = all_dq.get(uname, {"used_gb": 0.0, "soft_gb": 0.0, "hard_gb": float(u["disk_quota_gb"]), "status": "ok"})
         sr = sessions.get(uname)
+        ug = groups_map.get(uname, {"primary_group": "", "supplementary_groups": []})
         u["disk_usage"] = dq
         u["slice"] = slices_map.get(int(u["uid"]), {})
+        u["primary_group"] = ug["primary_group"]
+        u["groups"] = ug["supplementary_groups"]
         u["is_currently_booked"] = bool(active_res and active_res["username"] == uname)
         u["booked_hours"] = booked_hours_map.get(uname, 0.0)
         u["unbooked_elapsed_minutes"] = round(max(0, now - int(sr["first_seen_ts"])) / 60, 1) if sr else 0
         result.append(u)
     return {"items": result}
+
+
+@app.get("/api/admin/groups")
+def admin_list_groups(admin: Dict[str, Any] = Depends(require_admin)):
+    c = load_config()
+    return {
+        "groups": list_manageable_system_groups(c),
+        "policy": get_group_policy(c),
+    }
 
 
 def _run_conda_provision_bg(username: str) -> None:
@@ -1153,6 +1176,7 @@ def admin_create_user(body: CreateUserReq, admin: Dict[str, Any] = Depends(requi
     quotas = c.get("quotas", {})
     uname = body.username.strip()
     clean_disp = _sanitize_display_name(body.display_name, uname)
+    default_groups = get_group_policy(c)["user_default_groups"]
     ok, msg, uid = create_linux_user(
         username=uname,
         password=body.password,
@@ -1162,6 +1186,7 @@ def admin_create_user(body: CreateUserReq, admin: Dict[str, Any] = Depends(requi
         force_change_pw=body.force_change_pw,
         slurm_default_account=get_slurm_default_account(c),
         provision_conda=False,
+        extra_groups=default_groups,
     )
     if not ok or uid is None:
         raise HTTPException(status_code=400, detail=msg)
@@ -1183,7 +1208,7 @@ def admin_create_user(body: CreateUserReq, admin: Dict[str, Any] = Depends(requi
             admin["username"],
             "user_create",
             uname,
-            f"uid={uid} display_name={clean_disp} quota={body.disk_quota_gb}G force_change_pw={bool(body.force_change_pw)}",
+            f"uid={uid} display_name={clean_disp} quota={body.disk_quota_gb}G groups={','.join(default_groups)} force_change_pw={bool(body.force_change_pw)}",
         )
     _login_limiter.clear_user(uname)
     apply_slice_limits(int(uid), quotas["user_unbooked"])
@@ -1197,11 +1222,13 @@ def admin_create_user(body: CreateUserReq, admin: Dict[str, Any] = Depends(requi
             name=f"conda-provision-{uname}",
             daemon=True,
         ).start()
+    created_groups = get_user_groups(uname, cfg=c)["supplementary_groups"]
     return {
         "ok": True,
         "username": uname,
         "display_name": clean_disp,
         "uid": uid,
+        "groups": created_groups,
         "note": msg,
         "conda_async": conda_async,
         "force_change_pw": bool(body.force_change_pw),
@@ -1232,25 +1259,117 @@ def admin_set_role(username: str, body: RoleReq, admin: Dict[str, Any] = Depends
     new_role = body.role.strip()
     if new_role not in ("admin", "user"):
         raise HTTPException(status_code=400, detail="角色仅支持 admin 或 user")
+    c = load_config()
     with db_session(immediate=True) as conn:
         target = get_user_meta(conn, username)
         if not target:
             raise HTTPException(status_code=404, detail="用户不存在")
-        if target["role"] == "admin" and new_role == "user":
+        old_role = target["role"]
+        if old_role == "admin" and new_role == "user":
             remaining_admins = [a for a in list_admins(conn) if a["username"] != username]
             if not remaining_admins:
                 raise HTTPException(status_code=400, detail="不能移除最后一名管理员")
         conn.execute("UPDATE users_meta SET role=? WHERE username=?", (new_role, username))
-        if target["role"] == "admin" and new_role == "user":
+        if old_role == "admin" and new_role == "user":
             bump_user_token_version(conn, username)
-        log_audit(conn, admin["username"], "user_role_change", username, f"{target['role']} -> {new_role}")
+    ok_g, msg_g, group_diff = sync_user_role_groups(
+        username,
+        is_admin=(new_role == "admin"),
+        cfg=c,
+        remove_admin_extras_for_user=True,
+    )
     ensure_slurm_account_user(
         username,
         is_admin=(new_role == "admin"),
-        default_account=get_slurm_default_account(load_config()),
+        default_account=get_slurm_default_account(c),
     )
+    detail_parts = [f"{old_role} -> {new_role}"]
+    if group_diff.get("added"):
+        detail_parts.append(f"+groups={','.join(group_diff['added'])}")
+    if group_diff.get("removed"):
+        detail_parts.append(f"-groups={','.join(group_diff['removed'])}")
+    if not ok_g:
+        detail_parts.append(f"group_warn={msg_g}")
+    with db_session(immediate=True) as conn:
+        log_audit(conn, admin["username"], "user_role_change", username, " ".join(detail_parts))
     trigger_enforcer_sync()
-    return {"ok": True, "username": username, "role": new_role}
+    cur_groups = get_user_groups(username, cfg=c)["supplementary_groups"]
+    return {
+        "ok": True,
+        "username": username,
+        "role": new_role,
+        "groups": cur_groups,
+        "group_sync": group_diff,
+        "group_note": "" if ok_g else msg_g,
+    }
+
+
+@app.post("/api/admin/users/{username}/groups")
+def admin_set_user_groups(username: str, body: UserGroupsReq, admin: Dict[str, Any] = Depends(require_admin)):
+    if not validate_username(username):
+        raise HTTPException(status_code=404, detail="用户不存在")
+    c = load_config()
+    with db_session() as conn:
+        target = get_user_meta(conn, username)
+        if not target:
+            raise HTTPException(status_code=404, detail="用户不存在")
+        active_admins = [a["username"] for a in list_admins(conn)]
+
+    manageable = list_manageable_system_groups(c)
+    allowed_set = {g["name"] for g in manageable}
+    cur_info = get_user_groups(username, cfg=c)
+    primary_group = cur_info["primary_group"]
+    cur_supp = set(cur_info["supplementary_groups"])
+
+    req_groups: List[str] = []
+    invalid_groups: List[str] = []
+    seen = set()
+    for raw in body.groups or []:
+        gname = str(raw or "").strip()
+        if not gname or gname == primary_group or gname in seen:
+            continue
+        seen.add(gname)
+        if gname not in allowed_set:
+            invalid_groups.append(gname)
+        else:
+            req_groups.append(gname)
+    if invalid_groups:
+        raise HTTPException(
+            status_code=400,
+            detail=f"包含不支持或受保护的用户组：{', '.join(invalid_groups)}",
+        )
+
+    # Anti-lockout: never strip sudo from the last active admin holding sudo
+    if "sudo" in cur_supp and "sudo" not in req_groups:
+        other_admins = [a for a in active_admins if a != username]
+        other_groups_map = get_all_users_groups(other_admins, cfg=c) if other_admins else {}
+        other_has_sudo = any(
+            "sudo" in (other_groups_map.get(a, {}).get("supplementary_groups") or [])
+            for a in other_admins
+        )
+        if not other_has_sudo:
+            raise HTTPException(status_code=400, detail="不能移除最后一名具有 sudo 权限的管理员的 sudo 组")
+
+    ok, msg, diff = set_user_supplementary_groups(username, req_groups, allowed_set)
+    if not ok:
+        raise HTTPException(status_code=400, detail=msg)
+    after_groups = get_user_groups(username, cfg=c)["supplementary_groups"]
+    detail_parts = []
+    if diff.get("added"):
+        detail_parts.append(f"added={','.join(diff['added'])}")
+    if diff.get("removed"):
+        detail_parts.append(f"removed={','.join(diff['removed'])}")
+    detail_parts.append(f"groups={','.join(after_groups) if after_groups else '-'}")
+    with db_session(immediate=True) as conn:
+        log_audit(conn, admin["username"], "user_groups_update", username, " ".join(detail_parts))
+    return {
+        "ok": True,
+        "username": username,
+        "primary_group": primary_group,
+        "groups": after_groups,
+        "added": diff.get("added", []),
+        "removed": diff.get("removed", []),
+    }
 
 
 @app.post("/api/admin/users/{username}/password")

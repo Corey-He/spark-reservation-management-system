@@ -10,7 +10,7 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
-from common.config import get_slurm_default_account, get_status_json_path, load_config
+from common.config import get_group_policy, get_slurm_default_account, get_status_json_path, load_config
 from common.db import (
     bump_user_token_version,
     db_session,
@@ -24,7 +24,9 @@ from common.sysops import (
     apply_slice_limits,
     create_linux_user,
     ensure_slurm_account_user,
+    get_user_groups,
     set_disk_quota,
+    sync_user_role_groups,
     trigger_enforcer_sync,
 )
 
@@ -55,6 +57,8 @@ def main():
     p_sq.add_argument("username")
     p_sq.add_argument("quota_gb", type=int)
 
+    sub.add_parser("sync-groups", help="按角色仅增量同步所有托管用户的默认附加用户组（不移除现有组）")
+
     args = parser.parse_args()
 
     if args.cmd == "status":
@@ -79,6 +83,7 @@ def main():
     elif args.cmd == "create-user":
         pw = args.password or getpass.getpass("请输入初始密码: ")
         quotas = cfg.get("quotas", {})
+        default_groups = get_group_policy(cfg)["user_default_groups"]
         ok, msg, uid = create_linux_user(
             args.username,
             pw,
@@ -87,6 +92,7 @@ def main():
             mount=str(quotas.get("disk_mount", "/")),
             force_change_pw=args.force_change_pw,
             slurm_default_account=slurm_acct,
+            extra_groups=default_groups,
         )
         if not ok or uid is None:
             print(f"失败: {msg}", file=sys.stderr)
@@ -140,6 +146,16 @@ def main():
             if u["role"] == "admin" and args.role == "user":
                 bump_user_token_version(conn, args.username)
             log_audit(conn, "cli", "user_role_change", args.username, f"{u['role']} -> {args.role}")
+        ok_g, msg_g, gdiff = sync_user_role_groups(
+            args.username,
+            is_admin=(args.role == "admin"),
+            cfg=cfg,
+            remove_admin_extras_for_user=True,
+        )
+        if not ok_g:
+            print(f"警告: 用户组同步失败: {msg_g}", file=sys.stderr)
+        elif gdiff.get("added") or gdiff.get("removed"):
+            print(f"用户组已同步: +{gdiff.get('added', [])} -{gdiff.get('removed', [])}")
         ok_sl, msg_sl = ensure_slurm_account_user(
             args.username,
             is_admin=(args.role == "admin"),
@@ -149,6 +165,32 @@ def main():
             print(f"警告: Slurm 记账同步失败: {msg_sl}", file=sys.stderr)
         trigger_enforcer_sync()
         print(f"已更新 {args.username} 角色为 {args.role}")
+    elif args.cmd == "sync-groups":
+        with db_session() as conn:
+            users = [dict(r) for r in conn.execute("SELECT username, role FROM users_meta ORDER BY uid ASC").fetchall()]
+        had_err = False
+        for u in users:
+            uname = u["username"]
+            is_admin = u["role"] == "admin"
+            ok_g, msg_g, gdiff = sync_user_role_groups(
+                uname,
+                is_admin=is_admin,
+                cfg=cfg,
+                remove_admin_extras_for_user=False,
+            )
+            added = gdiff.get("added") or []
+            if added:
+                with db_session(immediate=True) as conn:
+                    log_audit(conn, "cli", "user_groups_sync", uname, f"role={u['role']} added={','.join(added)}")
+            cur = get_user_groups(uname, cfg=cfg)["supplementary_groups"]
+            status_txt = f"added={','.join(added)}" if added else "unchanged"
+            if not ok_g:
+                had_err = True
+                print(f"{uname} ({u['role']}): ERROR {msg_g} | {status_txt} | groups={','.join(cur) or '-'}", file=sys.stderr)
+            else:
+                print(f"{uname} ({u['role']}): {status_txt} | groups={','.join(cur) or '-'}")
+        if had_err:
+            sys.exit(1)
     elif args.cmd == "set-quota":
         with db_session() as conn:
             u = get_user_meta(conn, args.username)

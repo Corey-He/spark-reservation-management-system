@@ -101,6 +101,7 @@ mkdir -p "${APP_DIR}"/{app,common,enforcer,notify,static,bin,deploy}
 mkdir -p "${ETC_DIR}" "${VAR_DIR}" "${RUN_DIR}"
 chmod 0755 "${APP_DIR}" "${RUN_DIR}"
 chmod 0750 "${ETC_DIR}" "${VAR_DIR}"
+getent group sparkusers >/dev/null 2>&1 || groupadd sparkusers
 
 for d in app common enforcer notify static bin; do
   rm -rf "${APP_DIR:?}/${d}"

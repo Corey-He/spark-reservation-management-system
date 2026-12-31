@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Spark GPU 服务器预约系统</title>
-  <link rel="stylesheet" href="/static/style.css?v=20261230b" />
+  <link rel="stylesheet" href="/static/style.css?v=20261231a" />
 </head>
 <body>
   <!-- 登录页：单屏居中 macOS / iCloud 风格 -->
@@ -733,7 +733,7 @@
                 <table>
                   <thead>
                     <tr>
-                      <th>用户</th><th>角色</th><th>当前可用资源</th><th>个人磁盘空间</th><th>在约时长</th><th>未预约在线</th><th>操作</th>
+                      <th>用户</th><th>角色</th><th>系统用户组</th><th>当前可用资源</th><th>个人磁盘空间</th><th>在约时长</th><th>未预约在线</th><th>操作</th>
                     </tr>
                   </thead>
                   <tbody id="users-tbody"></tbody>
@@ -1011,7 +1011,7 @@
   <div id="modal-create-user" class="modal-backdrop hidden">
     <div class="modal">
       <h3>新建普通用户账号</h3>
-      <p class="caption muted" id="create-user-desc">自动创建独立个人目录，默认未预约限制与 300 GB 磁盘空间。</p>
+      <p class="caption muted" id="create-user-desc">自动创建独立个人目录、默认加入 sparkusers 组，并配置未预约限制与 300 GB 磁盘空间。</p>
       <form id="create-user-form">
         <label for="nu-username">系统账号名（Linux / SSH / 登录用）</label>
         <input id="nu-username" type="text" required placeholder="小写字母开头，例如：alice" />
@@ -1054,6 +1054,37 @@
     </div>
   </div>
 
+  <!-- 调整系统用户组弹窗 -->
+  <div id="modal-edit-user-groups" class="modal-backdrop hidden">
+    <div class="modal modal-groups">
+      <div class="modal-head-row">
+        <h3>调整系统用户组</h3>
+        <button type="button" class="btn btn-circle-icon" id="eug-close" aria-label="关闭">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"></path></svg>
+        </button>
+      </div>
+      <div class="group-modal-meta">
+        <span>系统账号：<code id="eug-username-label"></code></span>
+        <span>主组：<code id="eug-primary-group"></code></span>
+        <span>角色：<strong id="eug-role-label"></strong></span>
+      </div>
+      <p class="caption muted group-modal-hint">仅调整附加用户组，不影响正在运行的进程与作业，用户重新登录后生效。</p>
+      <form id="edit-user-groups-form">
+        <input type="hidden" id="eug-username" />
+        <div id="eug-groups-list" class="group-check-grid"></div>
+        <div id="eug-extra-readonly" class="group-readonly-row hidden"></div>
+        <div id="eug-error" class="error-msg hidden"></div>
+        <div class="modal-actions group-modal-actions">
+          <button type="button" class="btn btn-pearl btn-sm" id="eug-apply-role-default">按角色默认填入</button>
+          <div class="modal-footer-btns">
+            <button type="button" class="btn btn-secondary-pill" id="eug-cancel">取消</button>
+            <button type="submit" class="btn btn-primary" id="eug-submit">保存用户组</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <!-- 修改本人密码弹窗 -->
   <div id="modal-self-password" class="modal-backdrop hidden">
     <div class="modal">
@@ -1076,6 +1107,6 @@
   </div>
 
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
-  <script src="/static/app.js?v=20261230b"></script>
+  <script src="/static/app.js?v=20261231a"></script>
 </body>
 </html>
